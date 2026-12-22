@@ -41,12 +41,12 @@ a module still above the limit is split, between families, into
 
 from __future__ import annotations
 
-import ast
 import re
 import reprlib
 import shutil
 import subprocess
 import sys
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from os import PathLike
 from pathlib import Path
@@ -216,6 +216,16 @@ def _shown(
     return text if len(text) <= 40 else text[:39] + "…"
 
 
+def _bare(
+        value: object,
+        ) -> str:
+    """A value shown on its own: a string goes without its quotes."""
+
+    if type(value) is str:
+        return value if len(value) <= 28 else _shown(value)[1:-1]
+    return _shown(value)
+
+
 def _same(
         one: object,
         other: object,
@@ -231,34 +241,41 @@ def _same(
 def _change(
         before: object,
         after: object,
-        ) -> str:
+        ) -> tuple[str, tuple[str, ...]]:
     """What a Record layer added to the value under it: new items of a list,
-    tuple, string or dict, or the step of a number; else the new value."""
+    tuple, string or dict, or the step of a number; else the new value. The
+    text for a row, then the new items one by one, when there are any."""
 
     try:
         if (
                 isinstance(before, (list, tuple)) and isinstance(after, (list, tuple))
                 and len(after) > len(before) and list(after[:len(before)]) == list(before)
                 ):
-            return "+ " + ", ".join(_shown(item) for item in after[len(before):])
+            new = after[len(before):]
+            return "+ " + ", ".join(map(_shown, new)), tuple(map(_bare, new))
         if (
                 isinstance(before, str) and isinstance(after, str)
                 and len(after) > len(before) and after.startswith(before)
                 ):
-            return "+ " + _shown(after[len(before):])
+            tail = after[len(before):]
+            return "+ " + _shown(tail), (_bare(tail),)
         if (
                 isinstance(before, dict) and isinstance(after, dict)
                 and len(after) > len(before) and all(k in after and _same(v, after[k]) for k, v in before.items())
                 ):
-            return "+ " + ", ".join(f"{_shown(k)}: {_shown(v)}" for k, v in after.items() if k not in before)
+            pairs = [(k, v) for k, v in after.items() if k not in before]
+            return (
+                    "+ " + ", ".join(f"{_shown(k)}: {_shown(v)}" for k, v in pairs),
+                    tuple(f"{_bare(k)}: {_bare(v)}" for k, v in pairs),
+                    )
         if type(before) in (int, float) and type(after) in (int, float) and before != after:
             step = after - before
             shown = f"{step:+d}" if type(step) is int else f"{step:+g}"
-            return f"{shown} → {_shown(after)}"
+            return f"{shown} → {_shown(after)}", ()
     except Exception:
         pass
 
-    return f"= {_shown(after)}"
+    return f"= {_shown(after)}", ()
 
 
 def _namespace(
@@ -375,9 +392,10 @@ class _Graph:
         # the rows below and the arrows between them. Values, verdicts and
         # Ripped Tags belong to one object, and come only with ``live``.
         self.values: dict[tuple[type, str], str] = {}
+        self.added: dict[tuple[type, str], tuple[str, ...]] = {}
         self.now: dict[tuple[type, str], str] = {}
         self.layers: dict[type, int] = {}
-        self.fields: list[str] = []
+        self.fields: dict[str, str | None] = {}      # name → value when live
 
         if self.has_host:
             namespace = _namespace(subject)
@@ -387,14 +405,11 @@ class _Graph:
             if state is not None:
                 taken |= {*state.records, *state.actions, *state.deleted}
 
-            def field(name: str, value: object) -> str:
-                return f"{name} = {_shown(value)}" if live else name
-
-            self.fields = [
-                    field(name, value)
+            self.fields = {
+                    name: _shown(value) if live else None
                     for name, value in namespace.items()
                     if isinstance(name, str) and not name.startswith("_") and name not in taken
-                    ]
+                    }
 
             if live:
                 # What each Record layer put in, read from the snapshot
@@ -425,10 +440,13 @@ class _Graph:
                             continue
 
                         prior = before.get(member.name, _MISSING)
-                        self.values[tag, member.name] = (
-                                _change(prior, after) if member.extends and prior is not _MISSING
-                                else f"= {_shown(after)}"
-                                )
+                        key = (tag, member.name)
+
+                        if member.extends and prior is not _MISSING:
+                            self.values[key], self.added[key] = _change(prior, after)
+                        else:
+                            self.values[key] = f"= {_shown(after)}"
+
                         before[member.name] = after
 
                 for name, (tag, index) in latest.items():
@@ -586,51 +604,30 @@ def _title(
     return f"{mark} {title}"
 
 
-def _row(
-        graph: _Graph,
-        tag: type,
-        member: _Member,
-        now: bool = True,
+def _field(
+        name: str,
+        value: str | None,
+        sep: str = " = ",
         ) -> str:
-    """A row's text: kind, name, what the layer put in it, what the Agent
-    holds now when that changed since (unless ``now`` is false) and marks."""
+    """A host field's text: its name, and its value when there is one."""
 
-    text = f"{member.kind} {member.name}"
-    value = graph.values.get((tag, member.name))
-    held = graph.now.get((tag, member.name)) if now else None
-
-    if value is not None:
-        text += f" {value}"
-    if held is not None:
-        text += f" → now {held}"
-    if member.marks:
-        text += f" ({', '.join(member.marks)})"
-    return text
-
-
-def _holds(
-        graph: _Graph,
-        tag: type,
-        member: _Member,
-        ) -> bool | None:
-    """Whether a Post row holds now; None when nothing checks it here."""
-
-    return graph.status.get((tag, member.name)) if member.kind == "Post" else None
+    return name if value is None else f"{name}{sep}{value}"
 
 
 def _notes(
         graph: _Graph,
         part: list[type],
-        every: bool,
+        inside: bool,
         ) -> dict[tuple[type, int], list[str]]:
-    """How a row covers an earlier Layer, as words on the row: for every
-    link, or only for those whose earlier Layer is in another chart."""
+    """How a row covers an earlier Layer, as words on the row: for the
+    links inside this chart, or for those whose earlier Layer is in
+    another one."""
 
     drawn = set(part)
     notes: dict[tuple[type, int], list[str]] = {}
 
     for tag, index, prior, _, relation in graph.links:
-        if tag in drawn and (every or prior not in drawn):
+        if tag in drawn and (prior in drawn) is inside:
             notes.setdefault((tag, index), []).append(f"↳ {relation} {prior.__name__}")
 
     return notes
@@ -639,19 +636,33 @@ def _notes(
 def _layerings(
         graph: _Graph,
         part: list[type],
-        ) -> dict[tuple[type, type, str], list[str]]:
-    """The layerings drawn as arrows in a chart, one per pair of Tags and
-    relation, with the names they share: ``(Elf, Wizard, "underlay")`` →
-    ``["spells"]``. Those reaching into another chart stay as words."""
+        ) -> dict[tuple[type, type, str], list[tuple[int, int]]]:
+    """The layerings drawn as arrows in a chart, by pair of Tags and
+    relation, with the rows they join: ``(Elf, Wizard, "underlay")`` →
+    ``[(earlier row, later row)]``. Those reaching into another chart stay
+    as words."""
 
     drawn = set(part)
-    arrows: dict[tuple[type, type, str], list[str]] = {}
+    arrows: dict[tuple[type, type, str], list[tuple[int, int]]] = {}
 
-    for tag, index, prior, _, relation in graph.links:
+    for tag, index, prior, earlier, relation in graph.links:
         if tag in drawn and prior in drawn:
-            arrows.setdefault((prior, tag, relation), []).append(graph.members[tag][index].name)
+            arrows.setdefault((prior, tag, relation), []).append((earlier, index))
 
     return arrows
+
+
+def _covering(
+        graph: _Graph,
+        part: list[type],
+        ) -> list[tuple[type, type, str, str]]:
+    """The boxes' layering arrows: earlier Tag, later Tag, relation and the
+    words on the arrow, such as ``underlay spells, hp``."""
+
+    return [
+            (prior, tag, relation, f"{relation} " + ", ".join(graph.members[tag][i].name for _, i in rows))
+            for (prior, tag, relation), rows in _layerings(graph, part).items()
+            ]
 
 
 def _paint(
@@ -664,20 +675,43 @@ def _paint(
     return f"<span style='color:{color}'>{html}</span>"
 
 
+def _channels(
+        color: str,
+        ) -> list[int]:
+    return [int(color[i:i + 2], 16) for i in (1, 3, 5)]
+
+
 def _rgb(
         color: str,
         ) -> str:
-    return "rgb({},{},{})".format(*(int(color[i:i + 2], 16) for i in (1, 3, 5)))
+    return "rgb({},{},{})".format(*_channels(color))
 
 
 @dataclass(frozen=True, slots=True)
 class _Line:
-    """One declaration as both formats draw it."""
+    """One declaration as every chart draws it."""
 
     kind: str
-    text: str                 # name, what the layer put in, marks
+    name: str
+    value: str | None         # what the layer put in, on one line
+    added: tuple[str, ...]    # the same item by item, when it added items
+    marks: tuple[str, ...]
     holds: bool | None        # a Post's verdict here, else None
     extras: tuple[str, ...]   # quiet lines under it: now …, ↳ underlay …
+
+    def text(
+            self,
+            value: bool = True,
+            ) -> str:
+        """Name, what the layer put in (unless ``value`` is false), marks."""
+
+        text = self.name
+
+        if value and self.value is not None:
+            text += f" {self.value}"
+        if self.marks:
+            text += f" ({', '.join(self.marks)})"
+        return text
 
 
 def _lines(
@@ -692,15 +726,41 @@ def _lines(
     lines = []
 
     for index, member in enumerate(graph.members[tag]):
-        now = graph.now.get((tag, member.name))
+        key = (tag, member.name)
+        # A Pre or Post may share a Record's name, but not its value.
+        record = member.kind == "Record"
+        now = graph.now.get(key) if record else None
         lines.append(_Line(
-                member.kind,
-                _row(graph, tag, member, now=False)[len(member.kind) + 1:],
-                _holds(graph, tag, member),
-                tuple(([f"now {now}"] if now is not None else []) + notes.get((tag, index), [])),
+                kind=member.kind,
+                name=member.name,
+                value=graph.values.get(key) if record else None,
+                added=graph.added.get(key, ()) if record else (),
+                marks=member.marks,
+                holds=graph.status.get(key) if member.kind == "Post" else None,
+                extras=(*([f"now {now}"] if now is not None else []), *notes.get((tag, index), ())),
                 ))
 
     return lines
+
+
+def _label(
+        line: _Line,
+        text: str,
+        plain: bool,
+        ) -> str:
+    """A declaration in Mermaid label HTML: its kind colored by what it
+    does, its text, and a Post's verdict. ``plain`` leaves the color out,
+    for a Ripped Tag, whose class greys it."""
+
+    kind = _text(line.kind)
+    html = kind if plain else _paint(_rgb(_COLORS[_FAMILY[line.kind]]), kind)
+    html += " " + _text(text)
+
+    if line.holds is False:
+        html += " " + _paint(_rgb("#ef4444"), "✗ BROKEN")
+    elif line.holds and not plain:
+        html += " " + _paint(_rgb("#10b981"), "✓ holds")
+    return html
 
 
 def _summary(
@@ -709,26 +769,34 @@ def _summary(
         notes: dict[tuple[type, int], list[str]],
         ) -> list[str]:
     """The box's lines after its title, as Mermaid label HTML: a quiet
-    divider, then each declaration with its kind colored by what it does.
-    A Ripped Tag's lines stay plain: its class greys them."""
+    divider, then each declaration."""
 
-    plain = tag in graph.ripped
-    rows = []
-
-    for line in _lines(graph, tag, notes):
-        kind = _text(line.kind)
-        html = (kind if plain else _paint(_rgb(_COLORS[_FAMILY[line.kind]]), kind))
-        html += " " + _text(line.text)
-
-        if line.holds is False:
-            html += " " + _paint(_rgb("#ef4444"), "✗ BROKEN")
-        elif line.holds and not plain:
-            html += " " + _paint(_rgb("#10b981"), "✓ holds")
-
-        html += "".join(f"<br><i>{_text(extra)}</i>" for extra in line.extras)
-        rows.append(html)
+    rows = [
+            _label(line, line.text(), plain=tag in graph.ripped)
+            + "".join(f"<br><i>{_text(extra)}</i>" for extra in line.extras)
+            for line in _lines(graph, tag, notes)
+            ]
 
     return ["─" * 14, *rows] if rows else []
+
+
+def _mermaid_styles(
+        used: set[str],
+        classes: list[str],
+        painted: dict[str, list[int]],
+        ) -> list[str]:
+    """A Mermaid chart's last lines: the looks it uses, what wears them, and
+    the layering links' colors, by link number."""
+
+    return [
+            *(f"  classDef {look} {style}" for look, style in _MERMAID_STYLES.items() if look in used),
+            *classes,
+            *(
+                f"  linkStyle {','.join(map(str, numbers))} stroke:{_LINK_COLORS[relation]},"
+                "stroke-width:2.5px,stroke-dasharray:8 5"
+                for relation, numbers in painted.items()
+                ),
+            ]
 
 
 def _mermaid(
@@ -749,12 +817,12 @@ def _mermaid(
         # The part's name in the box, not a title: not every renderer
         # draws Mermaid titles.
         head = [_text(graph.host), *([_text(name)] if name else [])]
-        fields = [_text(field) for field in graph.fields]
+        fields = [_text(_field(*item)) for item in graph.fields.items()]
         lines.append(f'  host(["{"<br>".join([*head, *(["─" * 14, *fields] if fields else [])])}"])')
         classes.append("  class host host")
         used.add("host")
 
-    notes = _notes(graph, part, every=False)
+    notes = _notes(graph, part, inside=False)
     modules = _by_module(part)
     boxed = len(modules) > 1
 
@@ -790,24 +858,13 @@ def _mermaid(
             count += 1
 
     # Layering runs from the earlier Tag to the later one, as the stack grows.
-    for (prior, tag, relation), names in _layerings(graph, part).items():
+    for prior, tag, relation, words in _covering(graph, part):
         head = "-.->" if relation == "underlay" else "-.-x"
-        label = _text(f"{relation} {', '.join(names)}")
-        lines.append(f'  {ids[prior]} {head}|"{label}"| {ids[tag]}')
+        lines.append(f'  {ids[prior]} {head}|"{_text(words)}"| {ids[tag]}')
         painted.setdefault(relation, []).append(count)
         count += 1
 
-    lines.extend(
-            f"  classDef {look} {style}"
-            for look, style in _MERMAID_STYLES.items()
-            if look in used
-            )
-    lines.extend(classes)
-    lines.extend(
-            f"  linkStyle {','.join(map(str, numbers))} stroke:{_LINK_COLORS[relation]},"
-            "stroke-width:2.5px,stroke-dasharray:8 5"
-            for relation, numbers in painted.items()
-            )
+    lines.extend(_mermaid_styles(used, classes, painted))
 
     return "\n".join(lines) + "\n"
 
@@ -861,12 +918,12 @@ def _graphviz(
     if graph.has_host:
         title = _html(graph.host) + (f"<BR/>{small.format(_html(name))}" if name else "")
         rows = [
-                (f"f{i}", small.format(tint.format("#475569", _html(field) or "&nbsp;")))
-                for i, field in enumerate(graph.fields)
+                (f"f{i}", small.format(tint.format("#475569", _html(_field(*item)) or "&nbsp;")))
+                for i, item in enumerate(graph.fields.items())
                 ]
         lines.append(f"  host [label={_table(title, rows)}, {_DOT_LOOKS['host']}];")
 
-    notes = _notes(graph, part, every=False)
+    notes = _notes(graph, part, inside=False)
     modules = _by_module(part)
     boxed = len(modules) > 1
 
@@ -886,7 +943,7 @@ def _graphviz(
             for index, line in enumerate(_lines(graph, tag, notes)):
                 kind = _html(line.kind)
                 html = kind if plain else tint.format(_COLORS[_FAMILY[line.kind]], kind)
-                html += " " + _html(line.text)
+                html += " " + _html(line.text())
 
                 if line.holds is False:
                     html += " " + tint.format("#ef4444", "✗ BROKEN")
@@ -913,14 +970,13 @@ def _graphviz(
     # Layering runs from the earlier Tag to the later one, as the stack
     # grows: the same arrows as the Mermaid chart, bold and dashed so they
     # stand apart from the thin Base arrows.
-    for (prior, tag, relation), names in _layerings(graph, part).items():
+    for prior, tag, relation, words in _covering(graph, part):
         color = _LINK_COLORS[relation]
         head = "normal" if relation == "underlay" else "tee"
-        label = f" {relation} {', '.join(names)} "
         lines.append(
                 f"  {ids[prior]} -> {ids[tag]} [style=dashed, penwidth=2.2,"
                 f' arrowsize=1, color="{color}", fontcolor="{color}", fontsize=10,'
-                f" arrowhead={head}, label={_quoted(label)}];"
+                f" arrowhead={head}, label={_quoted(f' {words} ')}];"
                 )
 
     lines.append("}")
@@ -934,6 +990,18 @@ _LANE_PAD = "2,1"
 _LANE_GRID = "#94a3b8"
 _LANE_RIPPED = "#8b8b8b"
 _LANE_TEXT = "#0f172a"
+
+
+def _unique(
+        name: str,
+        taken: set[str],
+        ) -> str:
+    """The name, suffixed until nothing has taken it, and now taken."""
+
+    while name in taken:
+        name += "_"
+    taken.add(name)
+    return name
 
 
 def _lane_port(
@@ -964,173 +1032,137 @@ def _lane_ports(
     taken: set[str] = {"title"}          # the header cell's port
 
     for name in rows:
-        port = _lane_port(name)
-        while port in taken:
-            port += "_"
-        taken.add(port)
-        ports[name] = port
+        ports[name] = _unique(_lane_port(name), taken)
 
     return ports
+
 
 def _lane_tint(
         color: str,
         ) -> str:
     """A pale row tint made from a family's own colour, not a new scheme."""
 
-    channels = [int(color[i:i + 2], 16) for i in (1, 3, 5)]
-    return "#" + "".join(f"{round(c + (255 - c) * 0.88):02x}" for c in channels)
+    return "#" + "".join(f"{round(c + (255 - c) * 0.88):02x}" for c in _channels(color))
 
 
 @dataclass(frozen=True, slots=True)
 class _LaneColumn:
-    """One column of a lanes chart: a host, a Tag or a Ripped Tag."""
+    """One column of a lanes chart: a host, a Tag or a Ripped Tag. It holds
+    what the column says; each format writes it its own way."""
 
     id: str
     title: str
-    cells: dict[str, str]         # global row name → the cell's HTML
-    tints: dict[str, str]         # global row name → its background colour
-    key: str | None = None        # the Tag, when this column has one
+    tag: type | None = None       # None for the host
     ripped: bool = False
-    fields: tuple[str, ...] = ()  # host field texts, with values when live
-    lines: tuple[tuple[str, _Line], ...] = ()   # Tag rows, with their declarations
-    words: dict[str, list[str]] = field(default_factory=dict)  # row → ↳ relation words
-    rows_of: dict[str, str] = field(default_factory=dict)  # overlaid member name → its row
-
-
-def _lane_rows(
-        graph: _Graph,
-        columns: list[_LaneColumn],
-        fields: list[str],
-        ) -> list[str]:
-    """The chart's global row list, in first-appearance order."""
-
-    rows: list[str] = []
-
-    for field in fields:
-        name = field.split(" = ", 1)[0]
-        if name not in rows:
-            rows.append(name)
-
-    for column in columns:
-        for name in column.cells:
-            if name not in rows:
-                rows.append(name)
-
-    return rows
+    fields: dict[str, str | None] = field(default_factory=dict)   # the host's rows
+    lines: dict[str, _Line] = field(default_factory=dict)         # a Tag's rows, in its order
+    words: dict[str, list[str]] = field(default_factory=dict)     # row → ↳ relation words
 
 
 def _lane_columns(
         graph: _Graph,
         part: list[type],
-        notes: dict[tuple[type, int], list[str]],
         ) -> tuple[list[_LaneColumn], list[str]]:
-    """The columns in Overlay order, Ripped Tags last, with their rows.
-    Both formats use this one list, so their columns say the same things."""
+    """The columns, host first and Ripped Tags last, in Overlay order; and
+    every row name they use, in first-appearance order."""
 
-    place = {tag: number for number, tag in enumerate(part)}
-    ordered = sorted(
-            (tag for tag in part if tag not in graph.ripped),
-            key=lambda tag: (graph.layers.get(tag, len(part) + 1), place[tag]),
-            )
-    ripped = sorted(
-            (tag for tag in part if tag in graph.ripped),
-            key=lambda tag: (tag.__name__, tag.__module__),
-            )
-    columns: list[_LaneColumn] = []
-    fields = list(graph.fields)
-    layering_words: dict[tuple[type, str], list[str]] = {}
-    for (prior, tag, relation), names in _layerings(graph, part).items():
-        for row in names:
-            layering_words.setdefault((tag, row), []).append(
-                    f"↳ {relation} {prior.__name__}"
-                    )
+    notes = _notes(graph, part, inside=False)
+    relations = _notes(graph, part, inside=True)
+    ids = {tag: f"t{i}" for i, tag in enumerate(graph.tags)}
+    columns = [_LaneColumn("host", graph.host, fields=graph.fields)] if graph.has_host else []
 
-    if graph.has_host:
-        cells = {}
-        for field in fields:
-            name = field.split(" = ", 1)[0]
-            color = _LANE_TEXT
-            cells[name] = (
-                    f'<FONT COLOR="{color}" POINT-SIZE="10"><B>{_html(field) or "&nbsp;"}</B></FONT>'
-                    )
-
-        columns.append(_LaneColumn("host", graph.host, cells, {}, fields=tuple(fields)))
-    column_ids = {tag: f"t{i}" for i, tag in enumerate(graph.tags)}
-
-    for tag in [*ordered, *ripped]:
-        is_ripped = tag in graph.ripped
+    for tag in sorted(part, key=lambda tag: (tag in graph.ripped, graph.layers.get(tag, 0))):
+        ripped = tag in graph.ripped
         title = _title(graph, tag)
+        bases = [
+                source.__name__
+                for source, shape, label in graph.arrows
+                if shape is tag and label is None and source is not _HOST
+                ]
 
-        if not is_ripped:
-            bases = [
-                    source.__name__
-                    for source, base, label in graph.arrows
-                    if source is not tag and base is tag and label is None and source in graph.tags
-                    ]
-            if bases:
-                title += f' · on {", ".join(bases)}'
-        else:
+        if ripped:
             title += " · ripped"
+        elif bases:
+            title += f' · on {", ".join(bases)}'
 
-        cells: dict[str, str] = {}
-        member_lines: list[tuple[str, _Line]] = []
-        tints: dict[str, str] = {}
-        words: dict[str, list[str]] = {}
-        rows_of: dict[str, str] = {}
+        column = _LaneColumn(ids[tag], title, tag, ripped)
 
-        for index, (member, line) in enumerate(zip(graph.members[tag], _lines(graph, tag, notes))):
-            row = member.name
-            suffix = 1
-            while row in cells:      # a Tag may declare one name twice (Pre and Post)
-                suffix += 1
-                row = f"{member.name} ({suffix})"
-            kind = _html(line.kind)
-            color = _LANE_RIPPED if is_ripped else _COLORS[_FAMILY[line.kind]]
-            text_color = _LANE_RIPPED if is_ripped else _LANE_TEXT
-            html = f'<FONT COLOR="{color}" POINT-SIZE="9"><B>{kind}</B></FONT>'
-            html += f' <FONT COLOR="{text_color}" POINT-SIZE="10">{_html(line.text) or "&nbsp;"}</FONT>'
+        for index, line in enumerate(_lines(graph, tag, notes)):
+            row = line.name
+            count = 1
 
-            if line.holds is False:
-                html += f' <FONT COLOR="#ef4444"><B>✗ BROKEN</B></FONT>'
-            elif line.holds and not is_ripped:
-                html += f' <FONT COLOR="#10b981"><B>✓ holds</B></FONT>'
-            if line.extras:
-                html += (
-                        f' <FONT COLOR="{_LANE_GRID}" POINT-SIZE="8"><I>'
-                        + _html("; ".join(line.extras)) + "</I></FONT>"
-                        )
-            if member.kind in _OVERLAID and (tag, member.name) in layering_words:
-                html += (
-                        f' <FONT COLOR="{_LANE_GRID}" POINT-SIZE="8"><I>'
-                        + _html("; ".join(layering_words[tag, member.name]))
-                        + "</I></FONT>"
-                        )
-                words[row] = layering_words[tag, member.name]
+            while row in column.lines:      # a Tag may declare one name twice (Pre and Post)
+                count += 1
+                row = f"{line.name} ({count})"
 
-            cells[row] = html
-            member_lines.append((row, line))
-            tints[row] = "#f1f5f9" if is_ripped else _lane_tint(color)
-            if member.kind in _OVERLAID and member.name not in rows_of:
-                rows_of[member.name] = row
+            column.lines[row] = line
 
-        columns.append(_LaneColumn(
-                column_ids[tag], title, cells, tints,
-                key=tag, ripped=is_ripped, lines=tuple(member_lines),
-                words=words, rows_of=rows_of,
-                ))
+            if (tag, index) in relations:
+                column.words[row] = relations[tag, index]
 
-    return columns, _lane_rows(graph, columns, fields)
+        columns.append(column)
+
+    return columns, list(dict.fromkeys(row for c in columns for row in (*c.fields, *c.lines)))
+
+
+def _lane_links(
+        graph: _Graph,
+        part: list[type],
+        columns: list[_LaneColumn],
+        ) -> Iterator[tuple[tuple[str, str], tuple[str, str], str]]:
+    """One layering arrow per shared member: the earlier (column id, row),
+    the later one, and the relation."""
+
+    cells = {column.tag: [(column.id, row) for row in column.lines] for column in columns}
+
+    for (prior, tag, relation), rows in _layerings(graph, part).items():
+        for earlier, later in rows:
+            yield cells[prior][earlier], cells[tag][later], relation
+
+
+def _lane_cells(
+        column: _LaneColumn,
+        ) -> dict[str, tuple[str, str]]:
+    """A Graphviz column's filled cells: row → its HTML and background."""
+
+    cells = {
+            name: (
+                f'<FONT COLOR="{_LANE_TEXT}" POINT-SIZE="10"><B>{_html(_field(name, value)) or "&nbsp;"}</B></FONT>',
+                "#ffffff",
+                )
+            for name, value in column.fields.items()
+            }
+
+    for row, line in column.lines.items():
+        color = _LANE_RIPPED if column.ripped else _COLORS[_FAMILY[line.kind]]
+        text_color = _LANE_RIPPED if column.ripped else _LANE_TEXT
+        html = f'<FONT COLOR="{color}" POINT-SIZE="9"><B>{_html(line.kind)}</B></FONT>'
+        html += f' <FONT COLOR="{text_color}" POINT-SIZE="10">{_html(line.text()) or "&nbsp;"}</FONT>'
+
+        if line.holds is False:
+            html += ' <FONT COLOR="#ef4444"><B>✗ BROKEN</B></FONT>'
+        elif line.holds and not column.ripped:
+            html += ' <FONT COLOR="#10b981"><B>✓ holds</B></FONT>'
+
+        for quiet in (line.extras, column.words.get(row)):
+            if quiet:
+                html += f' <FONT COLOR="{_LANE_GRID}" POINT-SIZE="8"><I>{_html("; ".join(quiet))}</I></FONT>'
+
+        cells[row] = (html, "#f1f5f9" if column.ripped else _lane_tint(color))
+
+    return cells
 
 
 def _lane_table(
         column: _LaneColumn,
         rows: list[str],
-        width: int,
         ports: dict[str, str],
         ) -> str:
     """One HTML-table node per column: a title, a rule, then one fixed-height
     cell for every global row, blank where the Tag does not declare it."""
 
+    cells = _lane_cells(column)
+    width = _lane_width([column.title, *(html for html, _ in cells.values())])
     border = _LANE_RIPPED if column.ripped else _LANE_GRID
     title_bg = "#f8fafc" if column.ripped else "#e2e8f0"
     title_color = _LANE_RIPPED if column.ripped else _LANE_TEXT
@@ -1144,11 +1176,9 @@ def _lane_table(
     for name in rows:
         height = f'HEIGHT="{_LANE_ROW_H}" WIDTH="{width}" ALIGN="LEFT"'
 
-        if name in column.cells:
-            body.append(
-                    f'<TR><TD PORT="{ports[name]}" {height} '
-                    f'BGCOLOR="{column.tints.get(name, "#ffffff")}">{column.cells[name]}</TD></TR>'
-                    )
+        if name in cells:
+            html, tint = cells[name]
+            body.append(f'<TR><TD PORT="{ports[name]}" {height} BGCOLOR="{tint}">{html}</TD></TR>')
         else:
             body.append(f"<TR><TD {height}>&nbsp;</TD></TR>")
 
@@ -1162,11 +1192,10 @@ def _lane_table(
 
 
 def _lane_width(
-        column: _LaneColumn,
+        texts: list[str],
         ) -> int:
     """A column is as wide as its longest visible line, not the chart's."""
 
-    texts = [column.title, *column.cells.values()]
     longest = max((len(re.sub(r"<[^>]*>", "", text)) for text in texts), default=0)
     return min(260, max(86, int(longest * 5.4) + 16))
 
@@ -1180,10 +1209,8 @@ def _graphviz_lanes(
     """Graphviz lanes: one table node per column, in a single rank, with
     straight port-to-port layering arrows."""
 
-    notes = _notes(graph, part, every=False)
-    columns, rows = _lane_columns(graph, part, notes)
+    columns, rows = _lane_columns(graph, part)
     ports = _lane_ports(rows)
-    widths = {column.id: _lane_width(column) for column in columns}
     ids = [column.id for column in columns]
     lines = [
             f"digraph {_quoted(name or graph.host)} {{",
@@ -1200,24 +1227,18 @@ def _graphviz_lanes(
     lines.append("")
 
     for column in columns:
-        lines.append(f"  {column.id} [label={_lane_table(column, rows, widths[column.id], ports)}];")
+        lines.append(f"  {column.id} [label={_lane_table(column, rows, ports)}];")
 
     lines.append("")
     lines.append("  // layering: earlier member to later member, same row")
 
-    for (prior, tag, relation), names in _layerings(graph, part).items():
-        color = _LINK_COLORS[relation]
+    for (source, start), (target, end), relation in _lane_links(graph, part, columns):
         head = "normal" if relation == "underlay" else "tee"
-        source = next(c for c in columns if c.key is prior)
-        target = next(c for c in columns if c.key is tag)
-        for name in names:           # one arrow per shared member, same row
-            start = ports[source.rows_of.get(name, name)]
-            end = ports[target.rows_of.get(name, name)]
-            lines.append(
-                    f"  {source.id}:{start}:e -> {target.id}:{end}:w "
-                    f"[constraint=false, style=dashed, penwidth=2.2, arrowsize=1, "
-                    f'color="{color}", arrowhead={head}];'
-                    )
+        lines.append(
+                f"  {source}:{ports[start]}:e -> {target}:{ports[end]}:w "
+                f"[constraint=false, style=dashed, penwidth=2.2, arrowsize=1, "
+                f'color="{_LINK_COLORS[relation]}", arrowhead={head}];'
+                )
 
     lines.append("}")
     return "\n".join(lines) + "\n"
@@ -1243,89 +1264,6 @@ def _swim_node(
     return f"{column.id}_{re.sub(r'[^A-Za-z0-9_]', '_', name).strip('_') or 'row'}"
 
 
-def _swim_pieces(
-        body: str,
-        ) -> list[str]:
-    """The items of a ``+ …`` contribution as readable strings: a list or
-    dict literal parsed exactly, else split on commas outside quotes and
-    brackets."""
-
-    for opener, closer in (("[", "]"), ("{", "}")):
-        try:
-            value = ast.literal_eval(opener + body + closer)
-        except (ValueError, SyntaxError):
-            continue
-        if isinstance(value, dict):
-            return [f"{k if isinstance(k, str) else _shown(k)}: "
-                    f"{v if isinstance(v, str) else _shown(v)}"
-                    for k, v in value.items()]
-        return [item if isinstance(item, str) else _shown(item) for item in value]
-
-    pieces: list[str] = []
-    buf: list[str] = []
-    quote = ""
-    depth = 0
-    index = 0
-    while index < len(body):
-        char = body[index]
-        if quote:
-            buf.append(char)
-            if char == quote and body[index - 1] != "\\":
-                quote = ""
-        elif char in "'\"":
-            quote = char
-            buf.append(char)
-        elif char in "([{":
-            depth += 1
-            buf.append(char)
-        elif char in ")]}":
-            depth = max(depth - 1, 0)
-            buf.append(char)
-        elif depth == 0 and body[index:index + 2] == ", ":
-            pieces.append("".join(buf))
-            buf = []
-            index += 2
-            continue
-        else:
-            buf.append(char)
-        index += 1
-    pieces.append("".join(buf))
-
-    out = []
-    for piece in pieces:
-        piece = piece.strip()
-        if len(piece) >= 2 and piece[0] in "'\"" and piece[-1] == piece[0]:
-            piece = piece[1:-1]
-        out.append(piece)
-    return out
-
-
-def _swim_items(
-        text: str,
-        ) -> tuple[str, list[str]]:
-    """Split a Record's list contribution into the node's text and the items
-    that hang off it: ``spells + 'a', 'b'`` becomes ``spells`` and
-    ``['a', 'b']``. A ``= value`` or ``+n → total`` row is left whole, even
-    when the value itself contains `` + ``; a trailing ``(mark)`` stays on
-    the node."""
-
-    marks = ""
-    found = re.search(r" \(([a-z, ]+)\)$", text)
-    if found:
-        marks, text = found.group(0), text[:found.start()]
-
-    match = re.match(r"(\S+) \+ (.+)", text)
-    if not match:
-        return text + marks, []
-
-    pieces = _swim_pieces(match.group(2))
-    items = pieces[:_SWIM_MAX_ITEMS]
-    if len(pieces) > _SWIM_MAX_ITEMS:
-        items.append("…")
-
-    return match.group(1) + marks, items
-
-
 def _mermaid_lanes(
         graph: _Graph,
         part: list[type],
@@ -1336,7 +1274,7 @@ def _mermaid_lanes(
     real declaration nodes and unlabelled layering links; the relation words
     sit in the later node's text."""
 
-    columns, rows = _lane_columns(graph, part, _notes(graph, part, every=False))
+    columns, rows = _lane_columns(graph, part)
     lines = [
             "---",
             "config:",
@@ -1356,72 +1294,45 @@ def _mermaid_lanes(
     count = 0                       # Mermaid numbers every edge, even plain ones
     painted: dict[str, list[int]] = {}
     taken: set[str] = set()          # no two nodes in a chart share an id
-    assigned: dict[tuple[str, str], str] = {}
-
-    def swim(column: _LaneColumn, name: str) -> str:
-        node = _swim_node(column, name)
-        while node in taken:
-            node += "_"
-        taken.add(node)
-        assigned[column.id, name] = node
-        return node
+    ids: dict[tuple[str, str], str] = {}          # (column id, row) → its node
 
     for column in columns:
         lines.append(f'  subgraph {column.id}["{_text(column.title) or " "}"]')
         nodes: list[str] = []
         hanging: list[tuple[str, list[str]]] = []
         broken: list[str] = []
-        fields = {field.split(" = ", 1)[0]: field for field in column.fields}
-        declared = dict(column.lines)
 
         for row in rows:                 # source order is the global row order
-            if row in fields:
-                node = swim(column, row)
-                lines.append(f'    {node}["{_text(fields[row].replace(" = ", ": ", 1)) or " "}"]')
-                nodes.append(node)
+            if row not in column.fields and row not in column.lines:
                 continue
 
-            line = declared.get(row)
-
-            if line is None:
-                continue
-
-            family = _FAMILY[line.kind]
-            color = _rgb(_COLORS[family])
-            text = line.text
-
-            if line.kind == "Record" and not column.ripped:
-                text, items = _swim_items(text)
-            else:
-                items = []
-
-            word = _text(line.kind) if column.ripped else _paint(color, _text(line.kind))
-            label = f"{word} {_text(text)}"
-
-            if line.holds is False:
-                label += " " + _paint(_rgb("#ef4444"), "✗ BROKEN")
-            elif line.holds and not column.ripped:
-                label += " " + _paint(_rgb("#10b981"), "✓ holds")
-            if line.extras:
-                label += "".join(f"<br/><i>{_text(extra)}</i>" for extra in line.extras)
-            for word in column.words.get(row, ()):
-                label += (
-                        "<br/><span style='color:#94a3b8'><i>"
-                        + _text(word) + "</i></span>"
-                        )
-            node = swim(column, row)
-
-            opening, closing = _SWIM_SHAPES[family]
-            lines.append(f"    {node}{opening}\"{label}\"{closing}")
+            node = ids[column.id, row] = _unique(_swim_node(column, row), taken)
             nodes.append(node)
+
+            if row in column.fields:
+                text = _text(_field(row, column.fields[row], ": ")) or " "
+                lines.append(f'    {node}["{text}"]')
+                continue
+
+            line = column.lines[row]
+            # What a Record adds hangs off its node, item by item.
+            label = _label(line, line.text(value=not line.added), plain=column.ripped)
+            label += "".join(f"<br/><i>{_text(extra)}</i>" for extra in line.extras)
+            label += "".join(
+                    f"<br/><span style='color:#94a3b8'><i>{_text(word)}</i></span>"
+                    for word in column.words.get(row, ())
+                    )
+            opening, closing = _SWIM_SHAPES[_FAMILY[line.kind]]
+            lines.append(f'    {node}{opening}"{label}"{closing}')
 
             if line.holds is False:
                 broken.append(node)
-            if items:
-                hanging.append((node, items))
+            if line.added:
+                more = ["…"] if len(line.added) > _SWIM_MAX_ITEMS else []
+                hanging.append((node, [*line.added[:_SWIM_MAX_ITEMS], *more]))
 
         if not nodes:               # a Tag with no declarations still gets a column
-            node = swim(column, "empty")
+            node = _unique(_swim_node(column, "empty"), taken)
             pad = "#nbsp;" * max(len(column.title), 6)
             lines.append(f'    {node}["{pad}"]')
             nodes.append(node)
@@ -1429,20 +1340,15 @@ def _mermaid_lanes(
         # Items hang below the column's rows, so they do not stagger them.
         for parent, items in hanging:
             for index, item in enumerate(items):
-                extra = f"{parent}_i{index}"
-                while extra in taken:      # a member may already own this id
-                    extra += "_"
-                taken.add(extra)
+                extra = _unique(f"{parent}_i{index}", taken)
                 lines.append(f'    {extra}["{_text(item)}"]')
                 lines.append(f"    {parent} ---|+| {extra}")
                 count += 1
 
         look = "ripped" if column.ripped else (
-                _look(graph, column.key) if column.key is not None else None
+                _look(graph, column.tag) if column.tag is not None else None
                 )
-        if look == "broken":          # only the Post that fails owns the verdict
-            look = None
-        if look:
+        if look and look != "broken":          # only the Post that fails owns the verdict
             classes.extend(f"  class {node} {look}" for node in nodes)
             used.add(look)
         if broken:
@@ -1450,42 +1356,22 @@ def _mermaid_lanes(
             used.add("broken")
         lines.append("  end")
 
-    for (prior, tag, relation), names in _layerings(graph, part).items():
-        source = next(c for c in columns if c.key is prior)
-        target = next(c for c in columns if c.key is tag)
+    for source, target, relation in _lane_links(graph, part, columns):
         head = "-.->" if relation == "underlay" else "-.-x"
-        for name in names:           # one arrow per shared member, same row
-            lines.append(
-                    f"  {assigned[source.id, source.rows_of.get(name, name)]}"
-                    f" {head} {assigned[target.id, target.rows_of.get(name, name)]}"
-                    )
-            painted.setdefault(relation, []).append(count)
-            count += 1
+        lines.append(f"  {ids[source]} {head} {ids[target]}")
+        painted.setdefault(relation, []).append(count)
+        count += 1
 
-    lines.extend(
-            f"  classDef {look} {style}"
-            for look, style in _MERMAID_STYLES.items()
-            if look in used and look != "module"
-            )
-    lines.extend(classes)
-    lines.extend(
-            f"  linkStyle {','.join(map(str, numbers))} stroke:{_LINK_COLORS[relation]},"
-            "stroke-width:2.5px,stroke-dasharray:8 5"
-            for relation, numbers in painted.items()
-            )
+    lines.extend(_mermaid_styles(used, classes, painted))
 
     return "\n".join(lines) + "\n"
 
 
-_FORMATS = {
-        "mermaid": (_mermaid, ".mmd"),
-        "graphviz": (_graphviz, ".dot"),
+_FORMATS = {"mermaid": ".mmd", "graphviz": ".dot"}
+_LAYOUTS = {
+        "boxes": {"mermaid": _mermaid, "graphviz": _graphviz},
+        "lanes": {"mermaid": _mermaid_lanes, "graphviz": _graphviz_lanes},
         }
-_LANES = {
-        "mermaid": (_mermaid_lanes, ".mmd"),
-        "graphviz": (_graphviz_lanes, ".dot"),
-        }
-_LAYOUTS = ("boxes", "lanes")
 _DIRECTIONS = ("TD", "TB", "BT", "LR", "RL")
 _IMAGES = ("svg", "png")
 _SUFFIXES = (".mmd", ".dot", ".svg", ".png")          # what Save writes
@@ -1540,7 +1426,7 @@ def Diagram(
         raise ValueError(f"format is one of {', '.join(_FORMATS)}")
 
     _check_layout(layout, direction)
-    draw = (_LANES if layout == "lanes" else _FORMATS)[format][0]
+    draw = _LAYOUTS[layout][format]
     graph = _Graph(subject, live)
     parts, names = graph.parts(limit)
     divided = len(parts) > 1
@@ -1628,7 +1514,7 @@ def Save(
             format=format,
             layout=layout,
             )
-    suffix = _FORMATS[format][1]
+    suffix = _FORMATS[format]
     path = Path(path)
     base = path.stem if path.suffix.lower() in _SUFFIXES else path.name
     stems: list[str] = []

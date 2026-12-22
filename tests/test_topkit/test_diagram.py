@@ -1363,6 +1363,28 @@ class LanesTests(unittest.TestCase):
                 for port in {start, end}:
                     self.assertIn(f'PORT="{port}"', dot)
 
+    def test_an_added_object_with_a_comma_stays_one_item(self) -> None:
+        class Point:
+            def __repr__(self) -> str:
+                return "<Point 1, 2>"
+
+        Base = type("Base", (Tag,), {"__module__": "game.o", "path": Record(lambda agent: [])})
+        More = type("More", (Tag,), {
+                "__module__": "game.o",
+                "path": Record(lambda agent, prior: [*prior, Point(), "end"]),
+                })
+        ari = Hero()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            Base(ari)
+            More(ari)
+        (mmd,) = Diagram(ari, live=True, layout="lanes").values()
+
+        self.assertEqual(
+                re.findall(r'^    t1_path_i\d+\["(.*?)"\]$', mmd, re.MULTILINE),
+                ["#lt;Point 1, 2#gt;", "end"],
+                )
+
     def test_colliding_names_keep_their_own_nodes_and_ports(self) -> None:
         def rec(name, stored=False):
             def f(agent, prior=None):
