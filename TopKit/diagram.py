@@ -46,8 +46,7 @@ import reprlib
 import shutil
 import subprocess
 import sys
-from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from os import PathLike
 from pathlib import Path
 
@@ -131,6 +130,7 @@ _REPR = reprlib.Repr(
         maxstring=30, maxother=30, maxlong=30,
         maxlist=4, maxtuple=4, maxset=4, maxfrozenset=4, maxdict=3, maxlevel=2,
         )
+_MAX_ITEMS = 4        # of a Record's contribution, before …
 _MISSING = object()
 # Graphviz draws its own page, so the look is fixed: soft lines, rounded boxes.
 _RANKDIR = {"TD": "TB"}
@@ -216,14 +216,12 @@ def _shown(
     return text if len(text) <= 40 else text[:39] + "…"
 
 
-def _bare(
-        value: object,
+def _some(
+        items: list[str],
         ) -> str:
-    """A value shown on its own: a string goes without its quotes."""
+    """The first items of a contribution, and ``…`` for any more."""
 
-    if type(value) is str:
-        return value if len(value) <= 28 else _shown(value)[1:-1]
-    return _shown(value)
+    return ", ".join(items[:_MAX_ITEMS]) + (", …" if len(items) > _MAX_ITEMS else "")
 
 
 def _same(
@@ -241,41 +239,34 @@ def _same(
 def _change(
         before: object,
         after: object,
-        ) -> tuple[str, tuple[str, ...]]:
+        ) -> str:
     """What a Record layer added to the value under it: new items of a list,
-    tuple, string or dict, or the step of a number; else the new value. The
-    text for a row, then the new items one by one, when there are any."""
+    tuple, string or dict, or the step of a number; else the new value."""
 
     try:
         if (
                 isinstance(before, (list, tuple)) and isinstance(after, (list, tuple))
                 and len(after) > len(before) and list(after[:len(before)]) == list(before)
                 ):
-            new = after[len(before):]
-            return "+ " + ", ".join(map(_shown, new)), tuple(map(_bare, new))
+            return "+ " + _some([_shown(item) for item in after[len(before):]])
         if (
                 isinstance(before, str) and isinstance(after, str)
                 and len(after) > len(before) and after.startswith(before)
                 ):
-            tail = after[len(before):]
-            return "+ " + _shown(tail), (_bare(tail),)
+            return "+ " + _shown(after[len(before):])
         if (
                 isinstance(before, dict) and isinstance(after, dict)
                 and len(after) > len(before) and all(k in after and _same(v, after[k]) for k, v in before.items())
                 ):
-            pairs = [(k, v) for k, v in after.items() if k not in before]
-            return (
-                    "+ " + ", ".join(f"{_shown(k)}: {_shown(v)}" for k, v in pairs),
-                    tuple(f"{_bare(k)}: {_bare(v)}" for k, v in pairs),
-                    )
+            return "+ " + _some([f"{_shown(k)}: {_shown(v)}" for k, v in after.items() if k not in before])
         if type(before) in (int, float) and type(after) in (int, float) and before != after:
             step = after - before
             shown = f"{step:+d}" if type(step) is int else f"{step:+g}"
-            return f"{shown} → {_shown(after)}", ()
+            return f"{shown} → {_shown(after)}"
     except Exception:
         pass
 
-    return f"= {_shown(after)}", ()
+    return f"= {_shown(after)}"
 
 
 def _namespace(
@@ -392,10 +383,9 @@ class _Graph:
         # the rows below and the arrows between them. Values, verdicts and
         # Ripped Tags belong to one object, and come only with ``live``.
         self.values: dict[tuple[type, str], str] = {}
-        self.added: dict[tuple[type, str], tuple[str, ...]] = {}
         self.now: dict[tuple[type, str], str] = {}
         self.layers: dict[type, int] = {}
-        self.fields: dict[str, str | None] = {}      # name → value when live
+        self.fields: list[str] = []
 
         if self.has_host:
             namespace = _namespace(subject)
@@ -405,11 +395,11 @@ class _Graph:
             if state is not None:
                 taken |= {*state.records, *state.actions, *state.deleted}
 
-            self.fields = {
-                    name: _shown(value) if live else None
+            self.fields = [
+                    f"{name} = {_shown(value)}" if live else name
                     for name, value in namespace.items()
                     if isinstance(name, str) and not name.startswith("_") and name not in taken
-                    }
+                    ]
 
             if live:
                 # What each Record layer put in, read from the snapshot
@@ -440,13 +430,10 @@ class _Graph:
                             continue
 
                         prior = before.get(member.name, _MISSING)
-                        key = (tag, member.name)
-
-                        if member.extends and prior is not _MISSING:
-                            self.values[key], self.added[key] = _change(prior, after)
-                        else:
-                            self.values[key] = f"= {_shown(after)}"
-
+                        self.values[tag, member.name] = (
+                                _change(prior, after) if member.extends and prior is not _MISSING
+                                else f"= {_shown(after)}"
+                                )
                         before[member.name] = after
 
                 for name, (tag, index) in latest.items():
@@ -604,30 +591,19 @@ def _title(
     return f"{mark} {title}"
 
 
-def _field(
-        name: str,
-        value: str | None,
-        sep: str = " = ",
-        ) -> str:
-    """A host field's text: its name, and its value when there is one."""
-
-    return name if value is None else f"{name}{sep}{value}"
-
-
 def _notes(
         graph: _Graph,
         part: list[type],
-        inside: bool,
+        every: bool,
         ) -> dict[tuple[type, int], list[str]]:
-    """How a row covers an earlier Layer, as words on the row: for the
-    links inside this chart, or for those whose earlier Layer is in
-    another one."""
+    """How a row covers an earlier Layer, as words on the row: for every
+    link, or only for those whose earlier Layer is in another chart."""
 
     drawn = set(part)
     notes: dict[tuple[type, int], list[str]] = {}
 
     for tag, index, prior, _, relation in graph.links:
-        if tag in drawn and (prior in drawn) is inside:
+        if tag in drawn and (every or prior not in drawn):
             notes.setdefault((tag, index), []).append(f"↳ {relation} {prior.__name__}")
 
     return notes
@@ -692,26 +668,9 @@ class _Line:
     """One declaration as every chart draws it."""
 
     kind: str
-    name: str
-    value: str | None         # what the layer put in, on one line
-    added: tuple[str, ...]    # the same item by item, when it added items
-    marks: tuple[str, ...]
+    text: str                 # name, what the layer put in, marks
     holds: bool | None        # a Post's verdict here, else None
-    extras: tuple[str, ...]   # quiet lines under it: now …, ↳ underlay …
-
-    def text(
-            self,
-            value: bool = True,
-            ) -> str:
-        """Name, what the layer put in (unless ``value`` is false), marks."""
-
-        text = self.name
-
-        if value and self.value is not None:
-            text += f" {self.value}"
-        if self.marks:
-            text += f" ({', '.join(self.marks)})"
-        return text
+    extras: tuple[str, ...]   # quiet words after it: now …, ↳ underlay …
 
 
 def _lines(
@@ -730,12 +689,16 @@ def _lines(
         # A Pre or Post may share a Record's name, but not its value.
         record = member.kind == "Record"
         now = graph.now.get(key) if record else None
+        text = member.name
+
+        if record and key in graph.values:
+            text += f" {graph.values[key]}"
+        if member.marks:
+            text += f" ({', '.join(member.marks)})"
+
         lines.append(_Line(
                 kind=member.kind,
-                name=member.name,
-                value=graph.values.get(key) if record else None,
-                added=graph.added.get(key, ()) if record else (),
-                marks=member.marks,
+                text=text,
                 holds=graph.status.get(key) if member.kind == "Post" else None,
                 extras=(*([f"now {now}"] if now is not None else []), *notes.get((tag, index), ())),
                 ))
@@ -745,22 +708,22 @@ def _lines(
 
 def _label(
         line: _Line,
-        text: str,
         plain: bool,
         ) -> str:
     """A declaration in Mermaid label HTML: its kind colored by what it
-    does, its text, and a Post's verdict. ``plain`` leaves the color out,
-    for a Ripped Tag, whose class greys it."""
+    does, its text, a Post's verdict, and each quiet word on a line of its
+    own. ``plain`` leaves the color out, for a Ripped Tag, whose class
+    greys it."""
 
     kind = _text(line.kind)
     html = kind if plain else _paint(_rgb(_COLORS[_FAMILY[line.kind]]), kind)
-    html += " " + _text(text)
+    html += " " + _text(line.text)
 
     if line.holds is False:
         html += " " + _paint(_rgb("#ef4444"), "✗ BROKEN")
     elif line.holds and not plain:
         html += " " + _paint(_rgb("#10b981"), "✓ holds")
-    return html
+    return html + "".join(f"<br><i>{_text(extra)}</i>" for extra in line.extras)
 
 
 def _summary(
@@ -771,11 +734,7 @@ def _summary(
     """The box's lines after its title, as Mermaid label HTML: a quiet
     divider, then each declaration."""
 
-    rows = [
-            _label(line, line.text(), plain=tag in graph.ripped)
-            + "".join(f"<br><i>{_text(extra)}</i>" for extra in line.extras)
-            for line in _lines(graph, tag, notes)
-            ]
+    rows = [_label(line, plain=tag in graph.ripped) for line in _lines(graph, tag, notes)]
 
     return ["─" * 14, *rows] if rows else []
 
@@ -817,12 +776,12 @@ def _mermaid(
         # The part's name in the box, not a title: not every renderer
         # draws Mermaid titles.
         head = [_text(graph.host), *([_text(name)] if name else [])]
-        fields = [_text(_field(*item)) for item in graph.fields.items()]
+        fields = [_text(field) for field in graph.fields]
         lines.append(f'  host(["{"<br>".join([*head, *(["─" * 14, *fields] if fields else [])])}"])')
         classes.append("  class host host")
         used.add("host")
 
-    notes = _notes(graph, part, inside=False)
+    notes = _notes(graph, part, every=False)
     modules = _by_module(part)
     boxed = len(modules) > 1
 
@@ -883,6 +842,29 @@ def _quoted(
     return '"' + cleaned.replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ") + '"'
 
 
+def _dot_line(
+        line: _Line,
+        plain: bool,
+        size: int,
+        quiet: str,
+        ) -> str:
+    """A declaration in Graphviz label HTML, said as ``_label`` says it;
+    ``quiet`` is how each quiet word is set."""
+
+    tint = '<FONT COLOR="{}">{}</FONT>'
+    kind = _html(line.kind)
+    html = kind if plain else tint.format(_COLORS[_FAMILY[line.kind]], kind)
+    html += " " + _html(line.text)
+
+    if line.holds is False:
+        html += " " + tint.format("#ef4444", "✗ BROKEN")
+    elif line.holds and not plain:
+        html += " " + tint.format("#10b981", "✓ holds")
+
+    html += "".join(quiet.format(_html(extra)) for extra in line.extras)
+    return f'<FONT POINT-SIZE="{size}">{html}</FONT>'
+
+
 def _table(
         title: str,
         rows: list[tuple[str, str]],
@@ -907,7 +889,6 @@ def _graphviz(
     ids: dict[object, str] = {tag: f"t{i}" for i, tag in enumerate(graph.tags)}
     ids[_HOST] = "host"
     small = '<FONT POINT-SIZE="9">{}</FONT>'
-    tint = '<FONT COLOR="{}">{}</FONT>'
     lines = [
             f"digraph {_quoted(name or graph.host)} {{",
             f"  graph [rankdir={_RANKDIR.get(direction, direction)}, {_DOT_GRAPH}];",
@@ -918,12 +899,12 @@ def _graphviz(
     if graph.has_host:
         title = _html(graph.host) + (f"<BR/>{small.format(_html(name))}" if name else "")
         rows = [
-                (f"f{i}", small.format(tint.format("#475569", _html(_field(*item)) or "&nbsp;")))
-                for i, item in enumerate(graph.fields.items())
+                (f"f{i}", small.format(f'<FONT COLOR="#475569">{_html(field) or "&nbsp;"}</FONT>'))
+                for i, field in enumerate(graph.fields)
                 ]
         lines.append(f"  host [label={_table(title, rows)}, {_DOT_LOOKS['host']}];")
 
-    notes = _notes(graph, part, inside=False)
+    notes = _notes(graph, part, every=False)
     modules = _by_module(part)
     boxed = len(modules) > 1
 
@@ -935,24 +916,11 @@ def _graphviz(
             lines.append(f"    graph [label={_quoted(module)}, {_DOT_LOOKS['module']}];")
 
         for tag in tags:
-            plain = tag in graph.ripped
             title = _html(_title(graph, tag))
-            rows = []
-
-            # The same lines as the Mermaid box, said the same way.
-            for index, line in enumerate(_lines(graph, tag, notes)):
-                kind = _html(line.kind)
-                html = kind if plain else tint.format(_COLORS[_FAMILY[line.kind]], kind)
-                html += " " + _html(line.text())
-
-                if line.holds is False:
-                    html += " " + tint.format("#ef4444", "✗ BROKEN")
-                elif line.holds and not plain:
-                    html += " " + tint.format("#10b981", "✓ holds")
-
-                html += "".join(f"<BR/><I>{_html(extra)}</I>" for extra in line.extras)
-                rows.append((f"m{index}", small.format(html)))
-
+            rows = [
+                    (f"m{index}", _dot_line(line, tag in graph.ripped, 9, "<BR/><I>{}</I>"))
+                    for index, line in enumerate(_lines(graph, tag, notes))
+                    ]
             look = _look(graph, tag)
             extra = f", {_DOT_LOOKS[look]}" if look else ""
             lines.append(f"{indent}{ids[tag]} [label={_table(title, rows)}, {_DOT_SHAPES[_kind(tag)]}{extra}];")
@@ -984,57 +952,8 @@ def _graphviz(
     return "\n".join(lines) + "\n"
 
 
-_LANE_ROW_H = 18
-_LANE_TITLE_H = 24
-_LANE_PAD = "2,1"
 _LANE_GRID = "#94a3b8"
 _LANE_RIPPED = "#8b8b8b"
-_LANE_TEXT = "#0f172a"
-
-
-def _unique(
-        name: str,
-        taken: set[str],
-        ) -> str:
-    """The name, suffixed until nothing has taken it, and now taken."""
-
-    while name in taken:
-        name += "_"
-    taken.add(name)
-    return name
-
-
-def _lane_port(
-        name: str,
-        ) -> str:
-    """A declaration's name as a Graphviz port: a plain identifier when it
-    is one, else a deterministic safe id (Graphviz splits quoted ports at
-    ``:`` and mis-decodes ``\\``). The cell and the edge use one id, through
-    ``_lane_ports``, which keeps two names from sharing a port."""
-
-    if name.lower() not in _DOT_PORT_RESERVED and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
-        return name
-    return "p" + name.encode("utf-8").hex()
-
-
-# Words dot's scanner owns (case-insensitively), which cannot be a port.
-_DOT_PORT_RESERVED = frozenset(("digraph", "graph", "node", "edge", "subgraph", "strict"))
-
-
-def _lane_ports(
-        rows: list[str],
-        ) -> dict[str, str]:
-    """An injective port per row name: ``a:b`` hexes to ``p613a62`` and a
-    row literally named that keeps the plain form, so the later row is
-    suffixed until it is unique."""
-
-    ports: dict[str, str] = {}
-    taken: set[str] = {"title"}          # the header cell's port
-
-    for name in rows:
-        ports[name] = _unique(_lane_port(name), taken)
-
-    return ports
 
 
 def _lane_tint(
@@ -1047,29 +966,27 @@ def _lane_tint(
 
 @dataclass(frozen=True, slots=True)
 class _LaneColumn:
-    """One column of a lanes chart: a host, a Tag or a Ripped Tag. It holds
-    what the column says; each format writes it its own way."""
+    """One Tag's column of a lanes chart. Its rows go by name, and by count
+    when a Tag declares one name twice (Pre and Post), so that columns can
+    line their rows up. A row's place, ``m0`` on, is its id in the chart."""
 
     id: str
     title: str
-    tag: type | None = None       # None for the host
-    ripped: bool = False
-    fields: dict[str, str | None] = field(default_factory=dict)   # the host's rows
-    lines: dict[str, _Line] = field(default_factory=dict)         # a Tag's rows, in its order
-    words: dict[str, list[str]] = field(default_factory=dict)     # row → ↳ relation words
+    tag: type
+    ripped: bool
+    rows: dict[tuple[str, int], tuple[str, _Line]]
 
 
 def _lane_columns(
         graph: _Graph,
         part: list[type],
-        ) -> tuple[list[_LaneColumn], list[str]]:
-    """The columns, host first and Ripped Tags last, in Overlay order; and
-    every row name they use, in first-appearance order."""
+        ) -> tuple[list[_LaneColumn], list[tuple[str, int]]]:
+    """The Tags' columns in Overlay order, Ripped Tags last, and the rows
+    they share, in first-appearance order."""
 
-    notes = _notes(graph, part, inside=False)
-    relations = _notes(graph, part, inside=True)
+    notes = _notes(graph, part, every=True)
     ids = {tag: f"t{i}" for i, tag in enumerate(graph.tags)}
-    columns = [_LaneColumn("host", graph.host, fields=graph.fields)] if graph.has_host else []
+    columns = []
 
     for tag in sorted(part, key=lambda tag: (tag in graph.ripped, graph.layers.get(tag, 0))):
         ripped = tag in graph.ripped
@@ -1085,119 +1002,57 @@ def _lane_columns(
         elif bases:
             title += f' · on {", ".join(bases)}'
 
-        column = _LaneColumn(ids[tag], title, tag, ripped)
+        rows: dict[tuple[str, int], tuple[str, _Line]] = {}
 
-        for index, line in enumerate(_lines(graph, tag, notes)):
-            row = line.name
-            count = 1
+        for index, (member, line) in enumerate(zip(graph.members[tag], _lines(graph, tag, notes), strict=True)):
+            count = sum(name == member.name for name, _ in rows)
+            rows[member.name, count] = (f"m{index}", line)
 
-            while row in column.lines:      # a Tag may declare one name twice (Pre and Post)
-                count += 1
-                row = f"{line.name} ({count})"
+        columns.append(_LaneColumn(ids[tag], title, tag, ripped, rows))
 
-            column.lines[row] = line
-
-            if (tag, index) in relations:
-                column.words[row] = relations[tag, index]
-
-        columns.append(column)
-
-    return columns, list(dict.fromkeys(row for c in columns for row in (*c.fields, *c.lines)))
+    return columns, list(dict.fromkeys(row for column in columns for row in column.rows))
 
 
 def _lane_links(
         graph: _Graph,
         part: list[type],
         columns: list[_LaneColumn],
-        ) -> Iterator[tuple[tuple[str, str], tuple[str, str], str]]:
-    """One layering arrow per shared member: the earlier (column id, row),
-    the later one, and the relation."""
+        ) -> list[tuple[str, str, str, str, str]]:
+    """One layering arrow per shared member: the earlier column and row id,
+    the later ones, and the relation."""
 
-    cells = {column.tag: [(column.id, row) for row in column.lines] for column in columns}
+    ids = {column.tag: column.id for column in columns}
 
-    for (prior, tag, relation), rows in _layerings(graph, part).items():
-        for earlier, later in rows:
-            yield cells[prior][earlier], cells[tag][later], relation
-
-
-def _lane_cells(
-        column: _LaneColumn,
-        ) -> dict[str, tuple[str, str]]:
-    """A Graphviz column's filled cells: row → its HTML and background."""
-
-    cells = {
-            name: (
-                f'<FONT COLOR="{_LANE_TEXT}" POINT-SIZE="10"><B>{_html(_field(name, value)) or "&nbsp;"}</B></FONT>',
-                "#ffffff",
-                )
-            for name, value in column.fields.items()
-            }
-
-    for row, line in column.lines.items():
-        color = _LANE_RIPPED if column.ripped else _COLORS[_FAMILY[line.kind]]
-        text_color = _LANE_RIPPED if column.ripped else _LANE_TEXT
-        html = f'<FONT COLOR="{color}" POINT-SIZE="9"><B>{_html(line.kind)}</B></FONT>'
-        html += f' <FONT COLOR="{text_color}" POINT-SIZE="10">{_html(line.text()) or "&nbsp;"}</FONT>'
-
-        if line.holds is False:
-            html += ' <FONT COLOR="#ef4444"><B>✗ BROKEN</B></FONT>'
-        elif line.holds and not column.ripped:
-            html += ' <FONT COLOR="#10b981"><B>✓ holds</B></FONT>'
-
-        for quiet in (line.extras, column.words.get(row)):
-            if quiet:
-                html += f' <FONT COLOR="{_LANE_GRID}" POINT-SIZE="8"><I>{_html("; ".join(quiet))}</I></FONT>'
-
-        cells[row] = (html, "#f1f5f9" if column.ripped else _lane_tint(color))
-
-    return cells
+    return [
+            (ids[prior], f"m{earlier}", ids[tag], f"m{later}", relation)
+            for (prior, tag, relation), rows in _layerings(graph, part).items()
+            for earlier, later in rows
+            ]
 
 
 def _lane_table(
-        column: _LaneColumn,
-        rows: list[str],
-        ports: dict[str, str],
+        title: str,
+        cells: list[tuple[str, str]],
+        height: int,
+        ripped: bool = False,
         ) -> str:
-    """One HTML-table node per column: a title, a rule, then one fixed-height
-    cell for every global row, blank where the Tag does not declare it."""
+    """A Graphviz column: a title, a rule, then ``height`` rows of one
+    height, each a cell's attributes and HTML, blank past the last cell."""
 
-    cells = _lane_cells(column)
-    width = _lane_width([column.title, *(html for html, _ in cells.values())])
-    border = _LANE_RIPPED if column.ripped else _LANE_GRID
-    title_bg = "#f8fafc" if column.ripped else "#e2e8f0"
-    title_color = _LANE_RIPPED if column.ripped else _LANE_TEXT
+    border = _LANE_RIPPED if ripped else _LANE_GRID
+    dashed = ' STYLE="dashed"' if ripped else ""
+    cells = [*cells, *[("", "")] * (height - len(cells))]
     body = [
-            f'<TR><TD PORT="title" HEIGHT="{_LANE_TITLE_H}" WIDTH="{width}" '
-            f'ALIGN="CENTER" BGCOLOR="{title_bg}">'
-            f'<B><FONT COLOR="{title_color}" POINT-SIZE="11">{_html(column.title) or "&nbsp;"}</FONT></B></TD></TR>',
-            f'<TR><TD HEIGHT="3" WIDTH="{width}" BGCOLOR="{border}" BORDER="0"></TD></TR>',
+            f'<TR><TD PORT="title" HEIGHT="24" BGCOLOR="{"#f8fafc" if ripped else "#e2e8f0"}">'
+            f'<B>{_html(title) or "&nbsp;"}</B></TD></TR>',
+            *(["<HR/>"] if cells else []),
+            *(f'<TR><TD HEIGHT="24" ALIGN="LEFT"{look}>{html or "&nbsp;"}</TD></TR>' for look, html in cells),
             ]
-
-    for name in rows:
-        height = f'HEIGHT="{_LANE_ROW_H}" WIDTH="{width}" ALIGN="LEFT"'
-
-        if name in cells:
-            html, tint = cells[name]
-            body.append(f'<TR><TD PORT="{ports[name]}" {height} BGCOLOR="{tint}">{html}</TD></TR>')
-        else:
-            body.append(f"<TR><TD {height}>&nbsp;</TD></TR>")
-
-    dashed = ' STYLE="dashed"' if column.ripped else ""
     return (
-            f'<<TABLE BORDER="1" COLOR="{border}" CELLBORDER="0" CELLSPACING="0" '
-            f'CELLPADDING="{_LANE_PAD}"{dashed}>\n'
+            f'<<TABLE BORDER="1" COLOR="{border}" CELLBORDER="0" CELLSPACING="0" CELLPADDING="4"{dashed}>\n'
             + "\n".join(body)
             + "\n</TABLE>>"
             )
-
-
-def _lane_width(
-        texts: list[str],
-        ) -> int:
-    """A column is as wide as its longest visible line, not the chart's."""
-
-    longest = max((len(re.sub(r"<[^>]*>", "", text)) for text in texts), default=0)
-    return min(260, max(86, int(longest * 5.4) + 16))
 
 
 def _graphviz_lanes(
@@ -1206,38 +1061,48 @@ def _graphviz_lanes(
         name: str | None,
         direction: str,
         ) -> str:
-    """Graphviz lanes: one table node per column, in a single rank, with
-    straight port-to-port layering arrows."""
+    """Graphviz lanes: one table per column, side by side, with same-named
+    members in one row and straight layering arrows between them."""
 
     columns, rows = _lane_columns(graph, part)
-    ports = _lane_ports(rows)
-    ids = [column.id for column in columns]
+    height = max(len(rows), len(graph.fields))
+    quiet = ' <FONT COLOR="#64748b"><I>{}</I></FONT>'
+    ids = [*(["host"] if graph.has_host else []), *(column.id for column in columns)]
     lines = [
             f"digraph {_quoted(name or graph.host)} {{",
-            f'  graph [rankdir=TB, splines=line, nodesep=0.18, ranksep=0.5, '
-            f'pad="0.3", bgcolor="#ffffff", {_FONT}];',
-            f'  node [shape=plain, {_FONT}];',
-            f'  edge [{_FONT}, fontsize=9, arrowsize=0.9];',
-            "",
-            "  // one row of columns, host first",
+            f'  graph [rankdir=TB, splines=line, nodesep=0.5, pad="0.3", bgcolor="#ffffff", {_FONT}];',
+            f'  node [shape=plain, {_FONT}, fontsize=11, fontcolor="#0f172a"];',
+            "  edge [style=dashed, penwidth=2.2, arrowsize=0.9, constraint=false];",
             "  { rank=same; " + "; ".join(ids) + "; }",
             ]
-    if len(ids) > 1:
-        lines.append("  " + " -> ".join(ids) + " [style=invis, weight=100];")
-    lines.append("")
+
+    if len(ids) > 1:           # keeps the columns in order
+        lines.append("  " + " -> ".join(ids) + " [style=invis, weight=100, constraint=true];")
+
+    if graph.has_host:
+        fields = [("", f'<FONT POINT-SIZE="10">{_html(field) or "&nbsp;"}</FONT>') for field in graph.fields]
+        lines.append(f"  host [label={_lane_table(graph.host, fields, height)}];")
 
     for column in columns:
-        lines.append(f"  {column.id} [label={_lane_table(column, rows, ports)}];")
+        cells = []
 
-    lines.append("")
-    lines.append("  // layering: earlier member to later member, same row")
+        for row in rows:
+            if row not in column.rows:
+                cells.append(("", ""))
+                continue
 
-    for (source, start), (target, end), relation in _lane_links(graph, part, columns):
+            port, line = column.rows[row]
+            tint = "#f1f5f9" if column.ripped else _lane_tint(_COLORS[_FAMILY[line.kind]])
+            cells.append((f' PORT="{port}" BGCOLOR="{tint}"', _dot_line(line, column.ripped, 10, quiet)))
+
+        grey = f', fontcolor="{_LANE_RIPPED}"' if column.ripped else ""
+        lines.append(f"  {column.id} [label={_lane_table(column.title, cells, height, column.ripped)}{grey}];")
+
+    for source, start, target, end, relation in _lane_links(graph, part, columns):
         head = "normal" if relation == "underlay" else "tee"
         lines.append(
-                f"  {source}:{ports[start]}:e -> {target}:{ports[end]}:w "
-                f"[constraint=false, style=dashed, penwidth=2.2, arrowsize=1, "
-                f'color="{_LINK_COLORS[relation]}", arrowhead={head}];'
+                f"  {source}:{start}:e -> {target}:{end}:w "
+                f'[color="{_LINK_COLORS[relation]}", arrowhead={head}];'
                 )
 
     lines.append("}")
@@ -1252,16 +1117,6 @@ _SWIM_SHAPES = {
         "data": ("[", "]"),
         "act": ("(", ")"),
         }
-_SWIM_MAX_ITEMS = 4
-
-
-def _swim_node(
-        column: _LaneColumn,
-        name: str,
-        ) -> str:
-    """A node's id in one swimlane column."""
-
-    return f"{column.id}_{re.sub(r'[^A-Za-z0-9_]', '_', name).strip('_') or 'row'}"
 
 
 def _mermaid_lanes(
@@ -1270,9 +1125,9 @@ def _mermaid_lanes(
         name: str | None,
         direction: str,
         ) -> str:
-    """Mermaid lanes: `swimlane-beta TD`, one subgraph per column, with only
-    real declaration nodes and unlabelled layering links; the relation words
-    sit in the later node's text."""
+    """Mermaid lanes: `swimlane-beta TD`, one subgraph per column with a node
+    per declaration, and unlabelled layering links; the relation words sit
+    in the later node's text."""
 
     columns, rows = _lane_columns(graph, part)
     lines = [
@@ -1281,7 +1136,7 @@ def _mermaid_lanes(
             "  flowchart:",
             "    wrappingWidth: 360",
             "    nodeSpacing: 18",
-            "    rankSpacing: 22",
+            "    rankSpacing: 40",          # less hides the arrowheads
             "    padding: 6",
             "  themeVariables:",
             "    clusterBkg: transparent",
@@ -1291,76 +1146,47 @@ def _mermaid_lanes(
             ]
     classes: list[str] = []
     used: set[str] = set()
-    count = 0                       # Mermaid numbers every edge, even plain ones
     painted: dict[str, list[int]] = {}
-    taken: set[str] = set()          # no two nodes in a chart share an id
-    ids: dict[tuple[str, str], str] = {}          # (column id, row) → its node
 
-    for column in columns:
-        lines.append(f'  subgraph {column.id}["{_text(column.title) or " "}"]')
-        nodes: list[str] = []
-        hanging: list[tuple[str, list[str]]] = []
-        broken: list[str] = []
-
-        for row in rows:                 # source order is the global row order
-            if row not in column.fields and row not in column.lines:
-                continue
-
-            node = ids[column.id, row] = _unique(_swim_node(column, row), taken)
-            nodes.append(node)
-
-            if row in column.fields:
-                text = _text(_field(row, column.fields[row], ": ")) or " "
-                lines.append(f'    {node}["{text}"]')
-                continue
-
-            line = column.lines[row]
-            # What a Record adds hangs off its node, item by item.
-            label = _label(line, line.text(value=not line.added), plain=column.ripped)
-            label += "".join(f"<br/><i>{_text(extra)}</i>" for extra in line.extras)
-            label += "".join(
-                    f"<br/><span style='color:#94a3b8'><i>{_text(word)}</i></span>"
-                    for word in column.words.get(row, ())
-                    )
-            opening, closing = _SWIM_SHAPES[_FAMILY[line.kind]]
-            lines.append(f'    {node}{opening}"{label}"{closing}')
-
-            if line.holds is False:
-                broken.append(node)
-            if line.added:
-                more = ["…"] if len(line.added) > _SWIM_MAX_ITEMS else []
-                hanging.append((node, [*line.added[:_SWIM_MAX_ITEMS], *more]))
-
-        if not nodes:               # a Tag with no declarations still gets a column
-            node = _unique(_swim_node(column, "empty"), taken)
-            pad = "#nbsp;" * max(len(column.title), 6)
-            lines.append(f'    {node}["{pad}"]')
-            nodes.append(node)
-
-        # Items hang below the column's rows, so they do not stagger them.
-        for parent, items in hanging:
-            for index, item in enumerate(items):
-                extra = _unique(f"{parent}_i{index}", taken)
-                lines.append(f'    {extra}["{_text(item)}"]')
-                lines.append(f"    {parent} ---|+| {extra}")
-                count += 1
-
-        look = "ripped" if column.ripped else (
-                _look(graph, column.tag) if column.tag is not None else None
-                )
-        if look and look != "broken":          # only the Post that fails owns the verdict
-            classes.extend(f"  class {node} {look}" for node in nodes)
-            used.add(look)
-        if broken:
-            classes.extend(f"  class {node} broken" for node in broken)
-            used.add("broken")
+    def draw(column: str, title: str, nodes: list[str]) -> None:
+        # Mermaid collapses an empty lane, so one gets a blank node.
+        blank = f'{column}_empty["{"#nbsp;" * max(len(title), 6)}"]'
+        lines.append(f'  subgraph {column}["{_text(title) or " "}"]')
+        lines.extend(f"    {node}" for node in nodes or [blank])
         lines.append("  end")
 
-    for source, target, relation in _lane_links(graph, part, columns):
+    if graph.has_host:
+        draw("host", graph.host, [f'host_f{i}["{_text(field) or " "}"]' for i, field in enumerate(graph.fields)])
+
+    for column in columns:
+        nodes = []
+        # Only the Post that fails is marked broken, not its whole Tag.
+        look = "ripped" if column.ripped else _kind(column.tag)
+
+        for row in rows:                 # shared members come in one order
+            if row not in column.rows:
+                continue
+
+            place, line = column.rows[row]
+            node = f"{column.id}_{place}"
+            opening, closing = _SWIM_SHAPES[_FAMILY[line.kind]]
+            nodes.append(f'{node}{opening}"{_label(line, plain=column.ripped)}"{closing}')
+            mark = "broken" if line.holds is False else look
+
+            if mark != "tag":
+                classes.append(f"  class {node} {mark}")
+                used.add(mark)
+
+        if not nodes and look != "tag":
+            classes.append(f"  class {column.id}_empty {look}")
+            used.add(look)
+
+        draw(column.id, column.title, nodes)
+
+    for number, (source, start, target, end, relation) in enumerate(_lane_links(graph, part, columns)):
         head = "-.->" if relation == "underlay" else "-.-x"
-        lines.append(f"  {ids[source]} {head} {ids[target]}")
-        painted.setdefault(relation, []).append(count)
-        count += 1
+        lines.append(f"  {source}_{start} {head} {target}_{end}")
+        painted.setdefault(relation, []).append(number)
 
     lines.extend(_mermaid_styles(used, classes, painted))
 

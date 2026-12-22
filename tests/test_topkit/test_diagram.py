@@ -899,34 +899,37 @@ def _swim_links(text: str) -> list[tuple[str, str, str]]:
     return re.findall(r'^  (\w+) (-\.->|-\.-x) (\w+)$', text, re.MULTILINE)
 
 
-def _lane_tables(dot: str) -> dict[str, list[str | None]]:
-    """A DOT node → its HTML-table rows, with the title and rule removed."""
+def _shows(text: str, name: str) -> bool:
+    """Whether a lane row or node is the declaration of a name."""
 
-    tables: dict[str, list[str | None]] = {}
-    node: str | None = None
-
-    for line in dot.splitlines():
-        found = re.match(r"^  (\w+) \[label=<<TABLE", line)
-
-        if found:
-            node = found.group(1)
-            tables[node] = []
-        elif node and line.startswith("<TR>"):
-            port = re.search(r'PORT="([^"]+)"', line)
-            tables[node].append(port.group(1) if port else None)
-        elif node and line.startswith("</TABLE>>"):
-            node = None
-
-    return {key: rows[2:] for key, rows in tables.items()}
+    return re.match(rf"\w+ {re.escape(name)}(?!\w)", re.sub(r"<[^>]*>", "", text)) is not None
 
 
-def _lane_cell(dot: str, node: str, port: str) -> str:
-    """The table row that owns a port, including its relation words."""
+def _swim_node(text: str, column: str, name: str) -> str:
+    """The id of the node that declares a name in a Mermaid column."""
 
-    table = re.search(rf'^  {node} \[label=<<TABLE.*?</TABLE>>\];$', dot, re.MULTILINE | re.DOTALL)
-    assert table is not None
-    return next(line for line in table.group(0).splitlines() if f'PORT="{port}"' in line)
+    return next(node for node, label in _swim_column_nodes(text)[column].items() if _shows(label, name))
 
+
+def _lane_tables(dot: str) -> dict[str, list[str]]:
+    """A DOT node → its table's rows under the title, as written."""
+
+    return {
+            node: re.findall(r"^<TR>.*</TR>$", table, re.MULTILINE)[1:]
+            for node, table in re.findall(r"^  (\w+) \[label=<<TABLE(.*?)</TABLE>>", dot, re.MULTILINE | re.DOTALL)
+            }
+
+
+def _lane_cell(dot: str, node: str, name: str) -> str:
+    """The table row that declares a name, including its relation words."""
+
+    return next(row for row in _lane_tables(dot)[node] if _shows(row, name))
+
+
+def _lane_port(dot: str, node: str, name: str) -> str:
+    """Where an arrow meets the row that declares a name."""
+
+    return f'{node}:{re.search(r'PORT="(\w+)"', _lane_cell(dot, node, name)).group(1)}'
 
 
 def _lane_ids(dot: str) -> list[str]:
@@ -947,12 +950,12 @@ class LanesTests(unittest.TestCase):
                 )
         self.assertEqual(list(_lane_tables(dot)), _lane_ids(dot))
         self.assertEqual(
-                re.findall(r'PORT="title".*?POINT-SIZE="11">(.*?)</FONT>', dot),
+                re.findall(r'PORT="title".*?<B>(.*?)</B>', dot),
                 ["Hero", "① Kin", "② Mage"],
                 )
         nodes = _swim_column_nodes(mmd)
         mage = _swim_columns(mmd)[2][0]
-        self.assertIn("↳ underlay Kin", nodes[mage][f"{mage}_spells"])
+        self.assertIn("↳ underlay Kin", nodes[mage][_swim_node(mmd, mage, "spells")])
         self.assertIn("↳ underlay Kin", _lane_cell(dot, _lane_ids(dot)[2], "spells"))
 
     def test_mermaid_lanes_start_after_the_front_matter(self) -> None:
@@ -1007,9 +1010,9 @@ class LanesTests(unittest.TestCase):
 
         ids = _lane_ids(dot)
         underlay = next(line for line in dot.splitlines()
-                        if f"{ids[1]}:spells:e -> {ids[2]}:spells:w" in line)
+                        if f"{_lane_port(dot, ids[1], 'spells')}:e -> {_lane_port(dot, ids[2], 'spells')}:w" in line)
         replaces = next(line for line in dot.splitlines()
-                        if f"{ids[1]}:Greet:e -> {ids[2]}:Greet:w" in line)
+                        if f"{_lane_port(dot, ids[1], 'Greet')}:e -> {_lane_port(dot, ids[2], 'Greet')}:w" in line)
         self.assertIn('color="#8b5cf6"', underlay)
         self.assertIn("arrowhead=normal", underlay)
         self.assertIn('color="#f59e0b"', replaces)
@@ -1096,10 +1099,9 @@ class LanesTests(unittest.TestCase):
 
         self.assertEqual(list(tables), ids)
         self.assertEqual(len({len(rows) for rows in tables.values()}), 1)
-        sharing = [rows for rows in tables.values() if "spells" in rows]
-        self.assertEqual(len(sharing), 2)
-        self.assertEqual(len({rows.index("spells") for rows in sharing}), 1)
-        self.assertIn(f"{ids[1]}:spells:e -> {ids[2]}:spells:w", dot)
+        places = [place for rows in tables.values() for place, row in enumerate(rows) if _shows(row, "spells")]
+        self.assertEqual(places, [0, 0])          # level, and not pushed down by the host's fields
+        self.assertIn(f"{_lane_port(dot, ids[1], 'spells')}:e -> {_lane_port(dot, ids[2], 'spells')}:w", dot)
 
     @unittest.skipUnless(shutil.which("dot"), "Graphviz is not installed")
     def test_a_host_field_name_that_is_no_identifier_still_draws(self) -> None:
@@ -1118,23 +1120,20 @@ class LanesTests(unittest.TestCase):
         self.assertIn("<svg", picture.stdout)
         self.assertIn("first name", picture.stdout)
 
-    def test_live_lanes_add_host_values_and_list_items(self) -> None:
+    def test_live_lanes_add_host_values_and_contributions(self) -> None:
         ari = _mage()
         (general,) = Diagram(ari, layout="lanes").values()
         (mmd,) = Diagram(ari, live=True, layout="lanes").values()
         (dot,) = Diagram(ari, live=True, format="graphviz", layout="lanes").values()
 
         self.assertNotIn("'Ari'", general)
-        self.assertIn("name: 'Ari'", [label for nodes in _swim_column_nodes(mmd).values()
+        self.assertIn("name = 'Ari'", [label for nodes in _swim_column_nodes(mmd).values()
                                       for label in nodes.values()])
         self.assertIn("name = 'Ari'", dot)
 
         mage = _swim_columns(mmd)[2][0]
-        edges = re.findall(r'^\s+(\w+) ---\|\+\| (\w+)$', mmd, re.MULTILINE)
-        self.assertEqual(edges, [(f"{mage}_spells", f"{mage}_spells_i0")])
-        nodes = {node: label for group in _swim_column_nodes(mmd).values()
-                 for node, label in group.items()}
-        self.assertEqual(nodes[f"{mage}_spells_i0"], "Bolt")
+        self.assertIn("spells + 'Bolt'", _swim_column_nodes(mmd)[mage][_swim_node(mmd, mage, "spells")])
+        self.assertIn("spells + 'Bolt'", dot)
         self.assertIn("✓ holds", mmd)
 
     def test_a_layering_is_written_as_words_when_lanes_split_into_charts(self) -> None:
@@ -1153,41 +1152,6 @@ class LanesTests(unittest.TestCase):
         self.assertNotIn("-.->", parts["game.high"])
         self.assertIn("↳ replaces Low", dots["game.high"])
         self.assertNotIn(":e -> ", dots["game.high"])
-
-    def test_a_record_value_containing_plus_is_not_split_into_items(self) -> None:
-        class Calc(Tag):
-            @Record
-            def expr(agent) -> str:
-                return "x + y"
-        ari = Hero()
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            Calc(ari)
-        (mmd,) = Diagram(ari, live=True, layout="lanes").values()
-
-        self.assertIn("expr = 'x + y'", mmd)
-        self.assertNotIn("---|+|", mmd)
-
-    def test_a_list_item_containing_a_comma_stays_one_item(self) -> None:
-        class Base(Tag):
-            @Record
-            def xs(agent) -> list:
-                return ["a"]
-        class More(Tag):
-            @Record
-            def xs(agent, stored) -> list:
-                return stored + ["b, c", "d"]
-        ari = Hero()
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            Base(ari)
-            More(ari)
-        (mmd,) = Diagram(ari, live=True, layout="lanes").values()
-
-        nodes = {node: label for group in _swim_column_nodes(mmd).values()
-                 for node, label in group.items()}
-        items = [label for node, label in nodes.items() if re.fullmatch(r"t\d+_xs_i\d+", node)]
-        self.assertEqual(items, ["b, c", "d"])
 
     def test_a_marked_list_contribution_keeps_its_mark(self) -> None:
         class Base(Tag):
@@ -1208,28 +1172,7 @@ class LanesTests(unittest.TestCase):
 
         more = _swim_columns(mmd)[2][0]
         nodes = _swim_column_nodes(mmd)[more]
-        self.assertIn("(constant)", nodes[f"{more}_xs"])
-        self.assertEqual(nodes[f"{more}_xs_i0"], "b")
-
-    def test_a_dict_contribution_hangs_readable_items(self) -> None:
-        class Base(Tag):
-            @Record
-            def stats(agent) -> dict:
-                return {"hp": 5}
-        class More(Tag):
-            @Record
-            def stats(agent, stored) -> dict:
-                return {**stored, "mp": 3}
-        ari = Hero()
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            Base(ari)
-            More(ari)
-        (mmd,) = Diagram(ari, live=True, layout="lanes").values()
-
-        more = _swim_columns(mmd)[2][0]
-        nodes = _swim_column_nodes(mmd)[more]
-        self.assertEqual(nodes[f"{more}_stats_i0"], "mp: 3")
+        self.assertIn("xs + 'b' (constant)", nodes[_swim_node(mmd, more, "xs")])
 
     @unittest.skipUnless(shutil.which("dot"), "Graphviz is not installed")
     def test_a_single_column_graphviz_lanes_chart_still_draws(self) -> None:
@@ -1264,8 +1207,9 @@ class LanesTests(unittest.TestCase):
         self.assertIn("Rare · Pin", titles)
         pin = next(cid for cid, title in columns if title == "Rare · Pin")
         nodes = _swim_column_nodes(mmd)[pin]
-        self.assertIn("Record</span> rarity", nodes[f"{pin}_rarity"])
-        self.assertIn(f"class {pin}_rarity pin", mmd)
+        rarity = _swim_node(mmd, pin, "rarity")
+        self.assertIn("Record</span> rarity", nodes[rarity])
+        self.assertIn(f"class {rarity} pin", mmd)
 
     def test_a_deleted_member_draws_a_deletes_layering(self) -> None:
         class Base(Tag):
@@ -1290,59 +1234,48 @@ class LanesTests(unittest.TestCase):
         self.assertIn("↳ deletes Base", dot)
         self.assertIn('color="#ef4444", arrowhead=tee', dot)
 
-    def test_long_contributions_are_truncated_with_an_ellipsis(self) -> None:
+    def test_every_chart_shows_four_added_items_then_an_ellipsis(self) -> None:
         class Base(Tag):
             @Record
             def xs(agent) -> list:
                 return ["a"]
+
+            @Record
+            def ks(agent) -> dict:
+                return {}
+
+            @Record
+            def four(agent) -> tuple:
+                return ()
         class More(Tag):
             @Record
             def xs(agent, stored) -> list:
                 return stored + ["b", "c", "d", "e", "f"]
+
+            @Record
+            def ks(agent, stored) -> dict:
+                return {**stored, **dict.fromkeys(range(5), 0)}
+
+            @Record
+            def four(agent, stored) -> tuple:
+                return (*stored, 1, 2, 3, 4)
         ari = Hero()
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             Base(ari)
             More(ari)
-        (mmd,) = Diagram(ari, live=True, layout="lanes").values()
-
-        more = _swim_columns(mmd)[2][0]
-        nodes = _swim_column_nodes(mmd)[more]
-        self.assertEqual(
-                [nodes[f"{more}_xs_i{i}"] for i in range(5)],
-                ["b", "c", "d", "e", "…"],
-                )
-
-    @unittest.skipUnless(shutil.which("dot"), "Graphviz is not installed")
-    def test_a_name_with_colon_or_backslash_routes_its_port(self) -> None:
-        def rec(stored=False):
-            if stored:
-                def f(agent, prior):
-                    return prior + 1
-            else:
-                def f(agent):
-                    return 1
-            return Record(f)
-        for name in ("a:b", "a\\b"):
-            Base = type("Base", (Tag,), {"__module__": "game.p", name: rec()})
-            More = type("More", (Tag,), {"__module__": "game.p", name: rec(True)})
-            ari = Hero()
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")
-                Base(ari)
-                More(ari)
-            (dot,) = Diagram(ari, format="graphviz", layout="lanes").values()
-            done = subprocess.run(
-                    ["dot", "-Tsvg"], input=dot, text=True, encoding="utf-8", capture_output=True, check=True,
-                    )
-            self.assertNotIn("unrecognized", done.stderr)
-            port = "p" + name.encode("utf-8").hex()
-            self.assertIn(f't0:{port}:e -> t1:{port}:w', dot)
-            self.assertIn(f'PORT="{port}"', dot)
+        for layout in ("boxes", "lanes"):
+            for format in ("mermaid", "graphviz"):
+                with self.subTest(layout=layout, format=format):
+                    (text,) = Diagram(ari, live=True, layout=layout, format=format).values()
+                    self.assertRegex(text, r"xs \+ 'b', 'c', 'd', 'e', …(?!')")
+                    self.assertNotIn("'f'", text)
+                    self.assertIn("ks + 0: 0, 1: 0, 2: 0, 3: 0, …", text)
+                    self.assertRegex(text, r"four \+ 1, 2, 3, 4(?!, …)")
 
     @unittest.skipUnless(shutil.which("dot"), "Graphviz is not installed")
-    def test_a_dot_keyword_or_title_member_routes_to_its_own_row(self) -> None:
-        for name in ("Node", "Graph", "EDGE", "node", "title"):
+    def test_any_member_name_routes_to_its_own_row(self) -> None:
+        for name in ("Node", "Graph", "EDGE", "node", "title", "a:b", "a\\b", "m0"):
             Base = type("Base", (Tag,), {"__module__": "game.k", name: Action(lambda agent: 1)})
             More = type("More", (Tag,), {"__module__": "game.k", name: Action(lambda agent: 2)})
             ari = Hero()
@@ -1358,70 +1291,27 @@ class LanesTests(unittest.TestCase):
                         )
                 self.assertEqual(done.returncode, 0, done.stderr)
                 self.assertNotIn("unrecognized", done.stderr)
-                (start, end), = re.findall(r"^  t0:(\w+):e -> t1:(\w+):w", dot, re.MULTILINE)
-                self.assertNotIn("title", (start, end))
-                for port in {start, end}:
-                    self.assertIn(f'PORT="{port}"', dot)
+                start, end = (_lane_port(dot, column, name) for column in ("t0", "t1"))
+                self.assertIn(f"  {start}:e -> {end}:w ", dot)
 
-    def test_an_added_object_with_a_comma_stays_one_item(self) -> None:
-        class Point:
-            def __repr__(self) -> str:
-                return "<Point 1, 2>"
-
-        Base = type("Base", (Tag,), {"__module__": "game.o", "path": Record(lambda agent: [])})
-        More = type("More", (Tag,), {
-                "__module__": "game.o",
-                "path": Record(lambda agent, prior: [*prior, Point(), "end"]),
-                })
-        ari = Hero()
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            Base(ari)
-            More(ari)
-        (mmd,) = Diagram(ari, live=True, layout="lanes").values()
-
-        self.assertEqual(
-                re.findall(r'^    t1_path_i\d+\["(.*?)"\]$', mmd, re.MULTILINE),
-                ["#lt;Point 1, 2#gt;", "end"],
-                )
-
-    def test_colliding_names_keep_their_own_nodes_and_ports(self) -> None:
-        def rec(name, stored=False):
-            def f(agent, prior=None):
-                if stored:
-                    return (prior or []) + ["it"]
-                return ["x"] if name == "spells" else 1
-            f.__name__ = name
-            return Record(f)
-        Base = type("Base", (Tag,), {"__module__": "game.w", "spells": rec("spells")})
+    def test_similar_names_keep_their_own_nodes_and_ports(self) -> None:
+        names = ("a-b", "a_b", "a b", "a:b")
         More = type("More", (Tag,), {
                 "__module__": "game.w",
-                "spells": rec("spells", True),      # its item is t1_spells_i0
-                "spells_i0": rec("spells_i0"),      # the same id before the fix
-                "a-b": rec("a-b"),                  # slugs like a_b
-                "a_b": rec("a_b"),
+                **{name: Record(lambda agent: 1) for name in names},
                 })
         ari = Hero()
-        setattr(ari, "a:b", 1)                      # hexes to p613a62
-        setattr(ari, "p613a62", 2)                  # the plain form of that
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            Base(ari)
             More(ari)
 
         (mmd,) = Diagram(ari, live=True, layout="lanes").values()
         ids = re.findall(r'^ {4}([A-Za-z0-9_]+)[\["{(]', mmd, re.MULTILINE)
         self.assertEqual(len(ids), len(set(ids)))   # every node its own id
-        self.assertIn("t1_a_b", ids)                # a-b and a_b stay two nodes
-        self.assertIn("t1_a_b_", ids)
-        self.assertIn("t1_spells ---|+| t1_spells_i0_", mmd)   # not the member's id
+        self.assertEqual(len({_swim_node(mmd, "t0", name) for name in names}), 4)
 
         (dot,) = Diagram(ari, live=True, format="graphviz", layout="lanes").values()
-        for node, table in re.findall(r'^  (\w+) \[label=<<TABLE(.*?)>>\];$', dot, re.MULTILINE | re.DOTALL):
-            ports = [p for p in re.findall(r'PORT="([^"]+)"', table) if p != "title"]
-            self.assertEqual(len(ports), len(set(ports)), node)
-        self.assertIn('PORT="p613a62_"', dot)       # the literal name, disambiguated
-        self.assertIn('PORT="p613a62"', dot)
+        self.assertEqual(len({_lane_port(dot, "t0", name) for name in names}), 4)
 
     def test_each_shared_member_gets_its_own_layering_arrow(self) -> None:
         class Base(Tag):
@@ -1463,10 +1353,10 @@ class LanesTests(unittest.TestCase):
         (mmd,) = Diagram(ari, layout="lanes").values()
         (dot,) = Diagram(ari, format="graphviz", layout="lanes").values()
 
-        self.assertIn("t0_hp -.-> t1_hp", mmd)
-        self.assertIn("t0_Describe -.-> t1_Describe", mmd)   # the second shared member
-        self.assertIn("t0:hp:e -> t1:hp:w", dot)
-        self.assertIn("t0:Describe:e -> t1:Describe:w", dot)
+        for name in ("hp", "Describe"):
+            with self.subTest(name=name):
+                self.assertIn(f"{_swim_node(mmd, 't0', name)} -.-> {_swim_node(mmd, 't1', name)}", mmd)
+                self.assertIn(f"{_lane_port(dot, 't0', name)}:e -> {_lane_port(dot, 't1', name)}:w", dot)
 
     def test_pre_and_post_of_one_name_draw_both_rows(self) -> None:
         class Crew_Member(Tag):
@@ -1515,7 +1405,7 @@ class LanesTests(unittest.TestCase):
             warnings.simplefilter("ignore")
             T(ari)
         (mmd,) = Diagram(ari, live=True, layout="lanes").values()
-        self.assertIn("q: '&amp;quot;'", mmd)
+        self.assertIn("q = '&amp;quot;'", mmd)
 
         Weird = type("Weird", (Tag,), {"__module__": "game.w"})
         Weird.__name__ = "A#35;B"
@@ -1576,10 +1466,10 @@ class LanesTests(unittest.TestCase):
         bruiser = next(cid for cid, title in columns if "Bruiser" in title)
         capped = next(cid for cid, title in columns if "Capped" in title and "Bruiser" not in title)
         broken = [node for node, label in nodes[bruiser].items() if "BROKEN" in label]
-        self.assertEqual(broken, [f"{bruiser}_Strength_Capped"])
+        self.assertEqual(broken, [_swim_node(mmd, bruiser, "Strength_Capped")])
         self.assertIn("Post", nodes[bruiser][broken[0]])
         self.assertFalse(any("BROKEN" in label for label in nodes[capped].values()))
-        self.assertIn(f"class {bruiser}_Strength_Capped broken", mmd)
+        self.assertIn(f"class {broken[0]} broken", mmd)
         self.assertIn("✗ BROKEN", dot)
 
     def test_live_lanes_add_a_ripped_column(self) -> None:

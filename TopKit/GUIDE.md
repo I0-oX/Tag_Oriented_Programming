@@ -1348,12 +1348,10 @@ same-named members from one column to the next, in the same colours as boxes.
 Graphviz draws one table per column, with those members in shared rows. With
 `live=True` you also get the host's values, each Record's contributions,
 `✓ holds` / `✗ BROKEN` on the node that owns the verdict, and a dashed column
-for Ripped Tags at the end. Mermaid draws host fields as `name: value` nodes
-and hangs each list item from its Record; Graphviz keeps them in the rows.
-Lanes are always
-columns side by side, so `direction` applies only to boxes: `LR` with lanes
-raises. As with boxes, `image=` works only with `format="graphviz"`; a Mermaid
-chart is drawn by its viewer, which needs Mermaid 11.16 or later for lanes.
+for Ripped Tags at the end. Lanes are always columns side by side, so
+`direction` applies only to boxes: `LR` with lanes raises. As with boxes,
+`image=` works only with `format="graphviz"`; a Mermaid chart is drawn by its
+viewer, which needs Mermaid 11.16 or later for lanes.
 
 A Geometry with more than 40 Tags is split by code, one chart per module;
 `Diagram` hands back `{name: text}` and `Save` writes one

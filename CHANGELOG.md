@@ -47,8 +47,9 @@
   for checks, green for state and purple for behaviour, followed by the
   name. With `live=True`, a Record shows what its Layer contributed:
   `= value`, `+ item, item` for a list, tuple, string or dict it extends,
-  `+18 → 42` for a number; a Post ends in `✓ holds` in green or `✗ BROKEN`
-  in red, with a red border on a broken Tag; and a quiet italic `now value`
+  `+18 → 42` for a number, and `…` past four items; a Post ends in
+  `✓ holds` in green or `✗ BROKEN` in red, with a red border on a broken
+  Tag; and a quiet italic `now value`
   line follows a value changed after tagging. Contributions and `now`
   compare the values each Layer left, so a mutable value changed in place
   shows only its final value. Quiet italic `↳ underlay Kin`,
@@ -78,11 +79,9 @@
   in the same colours; Graphviz draws one table per column with those members
   in shared rows. With `live=True` lanes add the host's values, each Record's
   contributions, `✓ holds` / `✗ BROKEN` on the owning node and a dashed column
-  for Ripped Tags. Mermaid draws host fields as `name: value` nodes and hangs
-  each list item from its Record; Graphviz keeps them in the table rows.
-  Lanes are always columns left to
-  right, so `direction` applies only to boxes (`LR` with lanes raises), and
-  `image=` still needs `format="graphviz"`.
+  for Ripped Tags. Lanes are always columns left to right, so `direction`
+  applies only to boxes (`LR` with lanes raises), and `image=` still needs
+  `format="graphviz"`.
 
 - **Pin declarations and native Targets:** `class Rare(Pin)` declares a
   concrete Pin. Ordinary Tags apply to object instances; named Pins apply
