@@ -252,7 +252,9 @@ def _change(
                 ):
             return "+ " + ", ".join(f"{_shown(k)}: {_shown(v)}" for k, v in after.items() if k not in before)
         if type(before) in (int, float) and type(after) in (int, float) and before != after:
-            return f"{after - before:+g} → {_shown(after)}"
+            step = after - before
+            shown = f"{step:+d}" if type(step) is int else f"{step:+g}"
+            return f"{shown} → {_shown(after)}"
     except Exception:
         pass
 
@@ -1486,6 +1488,7 @@ _LANES = {
 _LAYOUTS = ("boxes", "lanes")
 _DIRECTIONS = ("TD", "TB", "BT", "LR", "RL")
 _IMAGES = ("svg", "png")
+_SUFFIXES = (".mmd", ".dot", ".svg", ".png")          # what Save writes
 
 
 def _check_layout(
@@ -1593,7 +1596,9 @@ def Save(
     Graphviz ``.dot`` with ``format="graphviz"``. ``live=True`` draws one
     object's state instead of the general structure; see ``Diagram``.
 
-    One part is written to ``path`` with that suffix; several parts beside
+    One part is written to ``path`` with that suffix, replacing a chart or
+    picture suffix it already has and keeping any other dot (``sol.v1`` makes
+    ``sol.v1.mmd``); several parts beside
     it, each named ``<stem>-<part name>``, with characters other than
     letters, digits, ``_`` and ``-`` made ``_``. With ``format="graphviz"``,
     ``image="svg"`` or ``image="png"`` also draws each part beside its
@@ -1625,21 +1630,22 @@ def Save(
             )
     suffix = _FORMATS[format][1]
     path = Path(path)
+    base = path.stem if path.suffix.lower() in _SUFFIXES else path.name
     stems: list[str] = []
     written: list[Path] = []
 
     for name, text in diagrams.items():
-        stem = path.stem
+        stem = base
 
         if len(diagrams) > 1:
             # Distinct names can share a slug ("game.feats" and "game_feats").
             slug = re.sub(r"[^\w-]+", "_", name).strip("_") or "part"
-            stem = f"{path.stem}-{slug}"
+            stem = f"{base}-{slug}"
             count = 1
 
             while stem in stems:
                 count += 1
-                stem = f"{path.stem}-{slug}-{count}"
+                stem = f"{base}-{slug}-{count}"
 
         stems.append(stem)
         source = path.with_name(f"{stem}{suffix}")

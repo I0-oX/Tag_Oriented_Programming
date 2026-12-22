@@ -1353,7 +1353,7 @@ and hangs each list item from its Record; Graphviz keeps them in the rows.
 Lanes are always
 columns side by side, so `direction` applies only to boxes: `LR` with lanes
 raises. As with boxes, `image=` works only with `format="graphviz"`; a Mermaid
-chart is drawn by its viewer.
+chart is drawn by its viewer, which needs Mermaid 11.16 or later for lanes.
 
 A Geometry with more than 40 Tags is split by code, one chart per module;
 `Diagram` hands back `{name: text}` and `Save` writes one

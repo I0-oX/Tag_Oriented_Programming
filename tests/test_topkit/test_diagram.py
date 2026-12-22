@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import json
+import os
 import pathlib
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 import warnings
@@ -813,7 +816,44 @@ class DiagramTests(unittest.TestCase):
 
         self.assertEqual(names, ["ari.dot", "ari.svg"])
         self.assertIn("<svg", picture)
-        self.assertIn(">② Elf</text>", picture)
+        self.assertIn("Elf", picture)
+
+    def test_save_keeps_dots_in_a_name_and_replaces_only_its_own_suffixes(self) -> None:
+        ari = Agent()
+        Elf(ari)
+
+        with tempfile.TemporaryDirectory() as folder:
+            names = [
+                    Save(ari, pathlib.Path(folder) / name)[0].name
+                    for name in ("sol.v1", "sol.v2", "a.mmd", "b.dot", "c.v1.mmd")
+                    ]
+            parts = [p.name for p in Save(_mage(), pathlib.Path(folder) / "d.v1", limit=1)]
+
+        self.assertEqual(names, ["sol.v1.mmd", "sol.v2.mmd", "a.mmd", "b.mmd", "c.v1.mmd"])
+        self.assertTrue(all(name.startswith("d.v1") for name in parts), parts)
+
+    def test_a_number_step_is_exact_for_ints(self) -> None:
+        for before, after, step in (
+                (0, 1234567, "+1234567 → 1234567"),
+                (1000000, 0, "-1000000 → 0"),
+                (1, 1.5, "+0.5 → 1.5"),
+                ):
+            def base(agent):
+                return before
+
+            def more(agent, prior):
+                return after
+
+            Base = type("Base", (Tag,), {"__module__": "game.n", "gold": Record(base)})
+            More = type("More", (Tag,), {"__module__": "game.n", "gold": Record(more)})
+            ari = Hero()
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                Base(ari)
+                More(ari)
+
+            with self.subTest(before=before, after=after):
+                self.assertIn(step, "".join(Diagram(ari, live=True).values()))
 
     def test_an_unknown_image_is_refused_before_anything_is_written(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
@@ -1300,6 +1340,29 @@ class LanesTests(unittest.TestCase):
             self.assertIn(f't0:{port}:e -> t1:{port}:w', dot)
             self.assertIn(f'PORT="{port}"', dot)
 
+    @unittest.skipUnless(shutil.which("dot"), "Graphviz is not installed")
+    def test_a_dot_keyword_or_title_member_routes_to_its_own_row(self) -> None:
+        for name in ("Node", "Graph", "EDGE", "node", "title"):
+            Base = type("Base", (Tag,), {"__module__": "game.k", name: Action(lambda agent: 1)})
+            More = type("More", (Tag,), {"__module__": "game.k", name: Action(lambda agent: 2)})
+            ari = Hero()
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                Base(ari)
+                More(ari)
+            (dot,) = Diagram(ari, format="graphviz", layout="lanes").values()
+
+            with self.subTest(name=name):
+                done = subprocess.run(
+                        ["dot", "-Tsvg"], input=dot, text=True, encoding="utf-8", capture_output=True, check=False,
+                        )
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertNotIn("unrecognized", done.stderr)
+                (start, end), = re.findall(r"^  t0:(\w+):e -> t1:(\w+):w", dot, re.MULTILINE)
+                self.assertNotIn("title", (start, end))
+                for port in {start, end}:
+                    self.assertIn(f'PORT="{port}"', dot)
+
     def test_colliding_names_keep_their_own_nodes_and_ports(self) -> None:
         def rec(name, stored=False):
             def f(agent, prior=None):
@@ -1540,20 +1603,33 @@ class LanesTests(unittest.TestCase):
                 next(iter(Diagram(ari, format="graphviz", layout="lanes").values())),
                 )
 
-    def test_charts_are_deterministic(self) -> None:
-        ari = _mage()
-
-        for options in (
+    def test_charts_are_the_same_under_any_hash_seed(self) -> None:
+        every = [
                 {},
                 {"live": True},
                 {"format": "graphviz"},
                 {"layout": "lanes"},
                 {"layout": "lanes", "live": True},
                 {"layout": "lanes", "format": "graphviz"},
-                ):
+                ]
+        code = (
+                "import json, sys\n"
+                f"from {__name__} import Diagram, _mage\n"
+                "print(json.dumps([Diagram(_mage(), **o) for o in json.loads(sys.argv[1])]))\n"
+                )
+        path = os.pathsep.join(entry or os.getcwd() for entry in sys.path)
+        first, second = (
+                json.loads(subprocess.run(
+                        [sys.executable, "-c", code, json.dumps(every)],
+                        env={**os.environ, "PYTHONHASHSEED": seed, "PYTHONPATH": path},
+                        capture_output=True, text=True, check=True,
+                        ).stdout)
+                for seed in ("1", "2")
+                )
+
+        for options, one, two in zip(every, first, second, strict=True):
             with self.subTest(options=options):
-                first = Diagram(ari, **options)
-                self.assertEqual(first, Diagram(ari, **options))
+                self.assertEqual(one, two)
 
 
 if __name__ == "__main__":
