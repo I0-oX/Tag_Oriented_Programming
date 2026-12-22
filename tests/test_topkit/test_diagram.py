@@ -745,7 +745,7 @@ class DiagramTests(unittest.TestCase):
         del Bridge[ari]
 
         for text in Diagram(ari, live=True, format="graphviz").values():
-            done = subprocess.run(["dot", "-Tsvg"], input=text, capture_output=True, text=True, check=False)
+            done = subprocess.run(["dot", "-Tsvg"], input=text, capture_output=True, text=True, encoding="utf-8", check=False)
             self.assertEqual(done.returncode, 0, done.stderr)
 
     def test_a_part_holds_at_least_one_tag(self) -> None:
@@ -763,7 +763,7 @@ class DiagramTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as folder:
             paths = Save(ari, pathlib.Path(folder) / "ari", limit=1)
-            written = {p.name: p.read_text() for p in paths}
+            written = {p.name: p.read_text(encoding="utf-8") for p in paths}
 
         parts = Diagram(ari, limit=1)
         self.assertEqual(
@@ -780,7 +780,7 @@ class DiagramTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as folder:
             paths = Save(ari, pathlib.Path(folder) / "ari", format="graphviz")
-            written = {p.name: p.read_text() for p in paths}
+            written = {p.name: p.read_text(encoding="utf-8") for p in paths}
 
         self.assertEqual(written, {"ari.dot": Diagram(ari, format="graphviz")["Agent"]})
 
@@ -789,7 +789,7 @@ class DiagramTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as folder:
             (path,) = Save(ari, pathlib.Path(folder) / "ari", live=True)
-            written = path.read_text()
+            written = path.read_text(encoding="utf-8")
 
         self.assertEqual(written, Diagram(ari, live=True)["Hero"])
         self.assertIn("name = 'Ari'", written)
@@ -809,7 +809,7 @@ class DiagramTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             paths = Save(ari, pathlib.Path(folder) / "ari", format="graphviz", image="svg")
             names = [p.name for p in paths]
-            picture = paths[1].read_text()
+            picture = paths[1].read_text(encoding="utf-8")
 
         self.assertEqual(names, ["ari.dot", "ari.svg"])
         self.assertIn("<svg", picture)
@@ -1072,7 +1072,7 @@ class LanesTests(unittest.TestCase):
         (dot,) = Diagram(ari, live=True, format="graphviz", layout="lanes").values()
 
         picture = subprocess.run(
-                ["dot", "-Tsvg"], input=dot, text=True, capture_output=True, check=True,
+                ["dot", "-Tsvg"], input=dot, text=True, encoding="utf-8", capture_output=True, check=True,
                 )
 
         self.assertIn("<svg", picture.stdout)
@@ -1203,7 +1203,7 @@ class LanesTests(unittest.TestCase):
         for dot, word in ((tag_dot, "x"), (host_dot, "name")):
             self.assertNotIn("style=invis", dot)
             picture = subprocess.run(
-                    ["dot", "-Tsvg"], input=dot, text=True, capture_output=True, check=True,
+                    ["dot", "-Tsvg"], input=dot, text=True, encoding="utf-8", capture_output=True, check=True,
                     )
             self.assertIn(word, picture.stdout)
 
@@ -1293,7 +1293,7 @@ class LanesTests(unittest.TestCase):
                 More(ari)
             (dot,) = Diagram(ari, format="graphviz", layout="lanes").values()
             done = subprocess.run(
-                    ["dot", "-Tsvg"], input=dot, text=True, capture_output=True, check=True,
+                    ["dot", "-Tsvg"], input=dot, text=True, encoding="utf-8", capture_output=True, check=True,
                     )
             self.assertNotIn("unrecognized", done.stderr)
             port = "p" + name.encode("utf-8").hex()
@@ -1467,7 +1467,7 @@ class LanesTests(unittest.TestCase):
         for subject in (empty_field, type("", (), {})(), type("", (Tag,), {}), control):
             (dot,) = Diagram(subject, layout="lanes", format="graphviz").values()
             done = subprocess.run(
-                    ["dot", "-Tsvg"], input=dot, text=True, capture_output=True, check=True,
+                    ["dot", "-Tsvg"], input=dot, text=True, encoding="utf-8", capture_output=True, check=True,
                     )
             self.assertIn("<svg", done.stdout)
             (mmd,) = Diagram(subject, layout="lanes").values()
@@ -1526,11 +1526,11 @@ class LanesTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             (path,) = Save(ari, pathlib.Path(folder) / "ari", layout="lanes")
             name = path.name
-            written = path.read_text()
+            written = path.read_text(encoding="utf-8")
             (dot_path,) = Save(
                     ari, pathlib.Path(folder) / "ari", format="graphviz", layout="lanes",
                     )
-            dot_written = dot_path.read_text()
+            dot_written = dot_path.read_text(encoding="utf-8")
 
         self.assertEqual(name, "ari.mmd")
         self.assertEqual(written, next(iter(Diagram(ari, layout="lanes").values())))

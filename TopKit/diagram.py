@@ -942,12 +942,12 @@ def _lane_port(
     ``:`` and mis-decodes ``\\``). The cell and the edge use one id, through
     ``_lane_ports``, which keeps two names from sharing a port."""
 
-    if name not in _DOT_PORT_RESERVED and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+    if name.lower() not in _DOT_PORT_RESERVED and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
         return name
     return "p" + name.encode("utf-8").hex()
 
 
-# Words dot's scanner owns, which cannot be a port even as an identifier.
+# Words dot's scanner owns (case-insensitively), which cannot be a port.
 _DOT_PORT_RESERVED = frozenset(("digraph", "graph", "node", "edge", "subgraph", "strict"))
 
 
@@ -959,7 +959,7 @@ def _lane_ports(
     suffixed until it is unique."""
 
     ports: dict[str, str] = {}
-    taken: set[str] = set()
+    taken: set[str] = {"title"}          # the header cell's port
 
     for name in rows:
         port = _lane_port(name)
@@ -1209,9 +1209,10 @@ def _graphviz_lanes(
         source = next(c for c in columns if c.key is prior)
         target = next(c for c in columns if c.key is tag)
         for name in names:           # one arrow per shared member, same row
-            port = ports[source.rows_of.get(name, name)]
+            start = ports[source.rows_of.get(name, name)]
+            end = ports[target.rows_of.get(name, name)]
             lines.append(
-                    f"  {source.id}:{port}:e -> {target.id}:{port}:w "
+                    f"  {source.id}:{start}:e -> {target.id}:{end}:w "
                     f"[constraint=false, style=dashed, penwidth=2.2, arrowsize=1, "
                     f'color="{color}", arrowhead={head}];'
                     )
@@ -1244,7 +1245,8 @@ def _swim_pieces(
         body: str,
         ) -> list[str]:
     """The items of a ``+ …`` contribution as readable strings: a list or
-    dict literal parsed exactly, else split on commas outside quotes."""
+    dict literal parsed exactly, else split on commas outside quotes and
+    brackets."""
 
     for opener, closer in (("[", "]"), ("{", "}")):
         try:
@@ -1260,6 +1262,7 @@ def _swim_pieces(
     pieces: list[str] = []
     buf: list[str] = []
     quote = ""
+    depth = 0
     index = 0
     while index < len(body):
         char = body[index]
@@ -1270,7 +1273,13 @@ def _swim_pieces(
         elif char in "'\"":
             quote = char
             buf.append(char)
-        elif body[index:index + 2] == ", ":
+        elif char in "([{":
+            depth += 1
+            buf.append(char)
+        elif char in ")]}":
+            depth = max(depth - 1, 0)
+            buf.append(char)
+        elif depth == 0 and body[index:index + 2] == ", ":
             pieces.append("".join(buf))
             buf = []
             index += 2
@@ -1491,7 +1500,7 @@ def _check_layout(
     if direction not in _DIRECTIONS:
         raise ValueError(f"direction is one of {', '.join(_DIRECTIONS)}")
 
-    if layout == "lanes" and direction != "TD":
+    if layout == "lanes" and direction not in ("TD", "TB"):
         raise ValueError("lanes are always columns; direction only applies to layout='boxes'")
 
 
